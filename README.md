@@ -30,9 +30,9 @@ python3 -m venv .venv
 pip install -r requirements.txt
 ```
 
-`requirements.txt` is intentionally empty: the bot uses only the Python standard
-library, so it runs on Raspberry Pi OS without compiling lxml or installing large
-optional SDKs.
+The pinned packages in `requirements.txt` are installed in the virtual
+environment. On a Raspberry Pi, use the system Python version supported by
+those packages.
 
 ### 3. Configure the token
 
@@ -97,6 +97,47 @@ The bot starts polling Telegram. With Supabase configured, normal data is stored
 remotely and `bot.db` is only used if the remote service fails. Removing
 Supabase is optional, but would make the bot depend on local SD-card storage
 for history, favorites, and cache.
+
+### 5. Keep the bot running and deploy pushes to a Raspberry Pi
+
+The `/start` Telegram command displays help; it cannot launch the bot process
+because Telegram can only deliver that command while the bot is already
+running. Install the systemd service once so the bot starts after a Pi reboot:
+
+```bash
+cd ~/telegram-movie-bot
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+sudo cp deploy/telegram-movie-bot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now telegram-movie-bot.service
+```
+
+For automatic deployment on pushes to `main`, register a GitHub self-hosted
+Actions runner on the Pi in this repository. Run the runner as the `hari` user
+and add the runner label `raspberry-pi`; the workflow uses that runner to copy
+the latest repository files into `/home/hari/telegram-movie-bot`, preserve
+`.env` and `bot.db`, then restart the service. In the repository's **Settings
+→ Actions → Runners**, choose **New self-hosted runner** and follow GitHub's
+Linux instructions on the Pi. Configure its labels to include `raspberry-pi`
+and install the runner as a service so it is available after reboots.
+
+Allow only the bot service restart command without a password for the `hari`
+runner account:
+
+```bash
+sudo visudo -f /etc/sudoers.d/telegram-movie-bot-deploy
+```
+
+Add this line, save, then verify the runner can run the restart command:
+
+```text
+hari ALL=(root) NOPASSWD: /usr/bin/systemctl restart telegram-movie-bot.service
+```
+
+Once configured, every push to `main` deploys and restarts the bot on the Pi.
+The workflow can also be started manually from the repository's **Actions**
+tab. Keep the Pi powered on and connected to GitHub for deployments to run.
 
 ---
 

@@ -1,0 +1,62 @@
+name: Deploy to Raspberry Pi
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: raspberry-pi-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on:
+      - self-hosted
+      - linux
+      - raspberry-pi
+    env:
+      APP_DIR: /home/hari/telegram-movie-bot
+      BEFORE_SHA: ${{ github.event.before }}
+      CURRENT_SHA: ${{ github.sha }}
+      EVENT_NAME: ${{ github.event_name }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Validate Python syntax
+        run: python3 -m py_compile bot.py
+
+      - name: Deploy files
+        run: |
+          test -d "$APP_DIR"
+          rsync -a \
+            --exclude='.git/' \
+            --exclude='.env' \
+            --exclude='bot.db' \
+            --exclude='.venv/' \
+            "$GITHUB_WORKSPACE/" "$APP_DIR/"
+          python3 -m py_compile "$APP_DIR/bot.py"
+
+      - name: Install changed dependencies
+        run: |
+          if [ "$EVENT_NAME" = "push" ] \
+            && [ -n "$BEFORE_SHA" ] \
+            && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null \
+            && git diff --quiet "$BEFORE_SHA" "$CURRENT_SHA" -- requirements.txt; then
+            echo "requirements.txt unchanged"
+            exit 0
+          fi
+          "$APP_DIR/.venv/bin/python" -m pip install \
+            -r "$APP_DIR/requirements.txt"
+
+      - name: Restart bot service
+        run: |
+          sudo -n /usr/bin/systemctl restart telegram-movie-bot.service
+          /usr/bin/systemctl is-active --quiet telegram-movie-bot.service
