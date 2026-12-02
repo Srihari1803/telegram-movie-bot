@@ -431,21 +431,27 @@ def extract_years(text: str) -> set[str]:
 def clean_movie_label(raw_label: str, query: str) -> str:
     label = raw_label.strip()
     
-    # Remove common junk
     junk = ["watch now", "watch online", "download", "full movie", "streaming", "free", "hd", "4k", "1080p", "720p", "480p"]
     for j in junk:
         label = re.sub(rf"(?i)\b{j}\b", "", label).strip()
         
-    # Extract year
     year_match = re.search(r"\b(19|20)\d{2}\b", label)
     year = f" ({year_match.group(0)})" if year_match else ""
     
-    # Clean up messy text
     digit_count = sum(c.isdigit() for c in label)
     if len(label) > 40 or digit_count > 4 or not label:
         return f"{query.title()}{year}"
         
     return f"{label}{year}"
+
+def encode_search_term(title: str) -> str:
+    encoded = []
+    for char in title.upper():
+        if "A" <= char <= "Z":
+            encoded.append(f"{ord(char) - 64:02d}")
+        else:
+            encoded.append(char)
+    return " ".join(encoded)
 
 COMMON_SEARCH_PATHS = ["/?s={q}", "/search?q={q}", "/search/{q}", "/?search={q}", "/search?keyword={q}", "/index.php?search={q}", "/search/{q}/1.html"]
 
@@ -474,7 +480,6 @@ def score_link(title: str, url: str, label: str) -> int:
     parsed = urlparse(url)
     url_path = unquote(parsed.path).lower().strip("/")
 
-    # Absolute block for empty paths (homepages)
     if not url_path:
         return 0
         
@@ -614,11 +619,11 @@ def telegram(method: str, **params: object) -> object:
         raise RuntimeError(payload.get("description", "Telegram API request failed"))
     return payload.get("result")
 
-def send(chat_id: int, text: str, reply_markup: dict | None = None) -> None:
+def send(chat_id: int, text: str, reply_markup: dict | None = None) -> dict:
     params: dict[str, object] = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
     if reply_markup is not None:
         params["reply_markup"] = reply_markup
-    telegram("sendMessage", **params)
+    return telegram("sendMessage", **params)
 
 def home_markup() -> dict:
     return {
@@ -630,9 +635,8 @@ def home_markup() -> dict:
     }
 
 def ask_question_markup(options: list[tuple[str, str]]) -> dict:
-    """Builds a keyboard with a list of (Label, CallbackData) options."""
     keyboard = []
-    for label, callback in options[:10]: # Max 10 to fit Telegram
+    for label, callback in options[:10]: 
         keyboard.append([{"text": label[:60], "callback_data": callback}])
     keyboard.append([{"text": "🏠 Home", "callback_data": "home"}])
     return {"inline_keyboard": keyboard}
@@ -643,8 +647,7 @@ def result_page_markup(session: SearchSession, page: int) -> dict:
     keyboard: list[list[dict]] = []
     
     for item in session.results[start:start + RESULTS_PER_PAGE]:
-        # UI Card format: Movie Name (Year) - [Site Domain]
-        button_text = f"🎬 {item['title']} - [{item['site']}]"
+        button_text = f"⏱️ {item['title']} | [{item['site']}]"
         keyboard.append([{"text": button_text[:60], "url": item["url"]}])
 
     nav = []
@@ -661,16 +664,19 @@ def result_page_markup(session: SearchSession, page: int) -> dict:
 def result_page_text(session: SearchSession, page: int) -> str:
     page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
     
-    # Futuristic / Clean UI
-    text = f'🔍 <b>Results for:</b> "{session.query.title()}"\n'
-    text += f"⚡ <i>Found in {session.search_time:.2f}s</i>\n\n"
-    text += f"📄 Page {page + 1}/{page_count}"
+    text = f'🎬 <b>{session.query.title()}</b>\n'
+    text += f'━━━━━━━━━━━━━━━━━━━━\n'
+    text += f'⏱️ <b>Processed in:</b> {session.search_time:.2f}s\n'
+    text += f'📡 <b>Nodes Scanned:</b> {len(SITES.get("movie", []))} sites\n'
+    text += f'📄 <b>Page:</b> {page + 1}/{page_count}\n'
+    text += f'━━━━━━━━━━━━━━━━━━━━\n\n'
+    text += f'<i>Tap a result below to open the direct stream page.</i>'
+    
     return text
 
 def send_result_page(chat_id: int, session: SearchSession, page: int) -> None:
     page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
     session.page = max(0, min(page, page_count - 1))
-    # Parse mode HTML lets us use bold text
     telegram("sendMessage", 
              chat_id=chat_id, 
              text=result_page_text(session, session.page), 
@@ -813,7 +819,6 @@ def handle_message(message: dict) -> None:
         send(chat_id, f"Send a {category} title to search.", home_markup())
         return
 
-    # Check if the title already contains a year (e.g., "Dune 2021")
     year_match = re.search(r"\b(19|20)\d{2}\b", title)
     if year_match:
         year = year_match.group(0)
@@ -821,9 +826,20 @@ def handle_message(message: dict) -> None:
     else:
         year = ""
 
-    msg = send(chat_id, f'🔍 <i>Searching all sites for "{title}"...</i>')
+    secret_code = encode_search_term(title)
     
-    # Start timer
+    msg_data = send(chat_id, 
+                    text=f"⚡ <b>[ SYSTEM INITIATED ]</b>\n\n🔐 <i>Decrypting target signature:</i>\n<code>{secret_code}</code>", 
+                    parse_mode="HTML")
+    msg_id = msg_data.get("message_id")
+    
+    try:
+        telegram("editMessageText", chat_id=chat_id, message_id=msg_id, 
+                 text=f"⚡ <b>[ SCANNING DATABASE ]</b>\n\n🔐 <i>Target signature:</i>\n<code>{secret_code}</code>\n\n🔄 <i>Bypassing secure nodes...</i>", 
+                 parse_mode="HTML")
+    except Exception:
+        pass
+
     start_time = time.time()
 
     try:
@@ -832,15 +848,18 @@ def handle_message(message: dict) -> None:
 
         search_time = time.time() - start_time
 
+        try:
+            telegram("deleteMessage", chat_id=chat_id, message_id=msg_id)
+        except Exception:
+            pass
+
         if not results:
             send(chat_id, "❌ No matching titles found on any of the configured sites.")
             return
 
-        # 1. Clean the results into a dictionary format
         parsed_results = []
         for s, u, l in results:
             clean_label = clean_movie_label(l, title)
-            # Extract the year from the label if it has one
             label_years = extract_years(clean_label)
             found_year = list(label_years)[0] if label_years else ""
             
@@ -849,40 +868,19 @@ def handle_message(message: dict) -> None:
                 "year": found_year
             })
 
-        # 2. Identify if there are multiple unique titles or years
         unique_years = set(r["year"] for r in parsed_results if r["year"])
-        unique_titles = set(r["title"] for r in parsed_results)
         
-        needs_clarification = False
-        questions = []
-
-        # Condition A: The user didn't specify a year, and we found multiple years
         if not year and len(unique_years) > 1:
-            needs_clarification = True
-            for y in sorted(unique_years):
-                questions.append((f"📅 Year: {y}", f"filter_year:{y}"))
-
-        # Condition B: We found very similar titles but with extra words (e.g., "Interstellar" vs "Interstellar Ella")
-        if len(unique_titles) > 1 and not needs_clarification:
-            # If there are multiple unique titles, let them pick the exact one
-            for t in sorted(unique_titles):
-                questions.append((f"🎬 {t}", f"filter_title:{t}"))
-
-        if needs_clarification or len(questions) > 1:
-            # Ask the user to pick the correct year or title
+            questions = [(f"📅 Year: {y}", f"filter_year:{y}") for y in sorted(unique_years)]
+            
             session = SearchSession(query=title, media_type=category, results=parsed_results, page=-1, search_time=search_time)
             _search_sessions[chat_id] = session
             
-            msg_text = f'⚠️ <b>Multiple matches found for:</b> "{title}"\n\n'
-            if not year and len(unique_years) > 1:
-                msg_text += "Please select the correct year to narrow the search:"
-            else:
-                msg_text += "Please select the exact title you are looking for:"
+            msg_text = f'⚠️ <b>Multiple years found for:</b> "{title}"\n\nPlease select the correct year to narrow the search:'
                 
             telegram("sendMessage", chat_id=chat_id, text=msg_text, reply_markup=ask_question_markup(questions), parse_mode="HTML")
             return
 
-        # 3. If only 1 clear result, just show it directly
         session = SearchSession(query=title, media_type=category, results=parsed_results, search_time=search_time)
         _search_sessions[chat_id] = session
         send_result_page(chat_id, session, 0)
@@ -935,29 +933,9 @@ def handle_callback_query(callback_query: dict) -> None:
         if not session:
             return
             
-        # Filter existing results by this year
         filtered = [r for r in session.results if r["year"] == year]
         
-        # Create a new session for the specific links
         new_session = SearchSession(query=f"{session.query} ({year})", media_type=session.media_type, results=filtered, search_time=session.search_time)
-        _search_sessions[chat_id] = new_session
-        send_result_page(chat_id, new_session, 0)
-        return
-
-    if data.startswith("filter_title:"):
-        try:
-            exact_title = data.split(":", 1)[1]
-        except ValueError:
-            return
-        session = _search_sessions.get(chat_id)
-        if not session:
-            return
-            
-        # Filter existing results by this exact title
-        filtered = [r for r in session.results if r["title"] == exact_title]
-        
-        # Create a new session for the specific links
-        new_session = SearchSession(query=exact_title, media_type=session.media_type, results=filtered, search_time=session.search_time)
         _search_sessions[chat_id] = new_session
         send_result_page(chat_id, new_session, 0)
         return
