@@ -14,6 +14,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -719,7 +720,10 @@ def handle_message(message: dict) -> None:
     if not isinstance(chat_id, int) or not text:
         return
 
+    # Strip weird invisible characters that sometimes come from mobile keyboards
+    text = text.replace("\u200b", "").strip()
     LOGGER.info("Received message from %s: %s", chat_id, text)
+    
     command, _, argument = text.partition(" ")
     command = command.lstrip("/").split("@", 1)[0].lower()
 
@@ -787,6 +791,11 @@ def handle_message(message: dict) -> None:
         if chat_id != MASTER_CHAT_ID:
             return
         send(chat_id, "Bot is running.\nSearch: Direct Site Scraper\nBackend: " + ("Supabase" if supabase_enabled() else "local SQLite"))
+        return
+
+    # If the text starts with a "/" but didn't match any of the above commands, STOP.
+    if text.startswith("/"):
+        send(chat_id, "Unknown command. Just type a movie title (without a /) to search!")
         return
 
     category = "tv" if command == "tv" else "movie"
