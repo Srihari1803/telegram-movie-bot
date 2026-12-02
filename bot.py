@@ -1,4 +1,3 @@
-cat << 'EOF' > /home/hari/telegram-movie-bot/bot.py
 """Telegram movie-search bot."""
 
 from __future__ import annotations
