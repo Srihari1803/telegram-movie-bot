@@ -746,9 +746,9 @@ def handle_message(message: dict) -> None:
         exact_year = year
         poster = ""
 
-    execute_site_search(chat_id, category, exact_title, exact_year, poster, msg_id=None)
+    execute_site_search(chat_id, category, exact_title, exact_year, poster)
 
-def execute_site_search(chat_id: int, category: str, title: str, year: str, poster: str, msg_id: int | None = None):
+def execute_site_search(chat_id: int, category: str, title: str, year: str, poster: str):
     try:
         msg_data = send(chat_id, f"🔍 Searching sites for \"{title}\"...")
         search_msg_id = msg_data.get("message_id")
@@ -834,7 +834,26 @@ def handle_callback_query(callback_query: dict) -> None:
         page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
         session.page = max(0, min(page, page_count - 1))
         message_id = message.get("message_id")
+        new_text = result_page_text(session, session.page)
+        new_markup = result_page_markup(session, session.page)
+
+        # Try to edit the photo caption first to keep the poster
+        if session.cover_img:
+            try:
+                telegram(
+                    "editMessageCaption",
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    caption=new_text,
+                    parse_mode="HTML",
+                    reply_markup=new_markup
+                )
+                return
+            except Exception:
+                # If editing fails (e.g. message is text, not photo), fall back
+                pass
         
+        # Fallback: delete and send a new photo/text
         try:
             if isinstance(message_id, int):
                 telegram("deleteMessage", chat_id=chat_id, message_id=message_id)
