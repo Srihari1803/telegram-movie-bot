@@ -116,6 +116,10 @@ def valid_site(value: object) -> bool:
     parsed = urlparse(value)
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
+def normalise_domain(value: str) -> str:
+    domain = urlparse(value).netloc.lower().split(":")[0].rstrip(".")
+    return domain[4:] if domain.startswith("www.") else domain
+
 def load_sites() -> dict[str, list[str]]:
     try:
         data = json.loads(SITES_FILE.read_text(encoding="utf-8"))
@@ -129,6 +133,7 @@ def load_sites() -> dict[str, list[str]]:
     }
 
 SITES = load_sites()
+# Moved this down to ensure normalise_domain is defined
 ALL_SITE_DOMAINS = set(normalise_domain(url) for urls in SITES.values() for url in urls)
 
 def supabase_request(table: str, method: str = "GET", query: dict | None = None, payload: object = None) -> list[dict]:
@@ -338,10 +343,6 @@ def fetch_with_meta(url: str, timeout: int = SEARCH_REQUEST_TIMEOUT) -> tuple[st
 def fetch(url: str, timeout: int = SEARCH_REQUEST_TIMEOUT) -> str:
     return fetch_with_meta(url, timeout=timeout)[1]
 
-def normalise_domain(value: str) -> str:
-    domain = urlparse(value).netloc.lower().split(":")[0].rstrip(".")
-    return domain[4:] if domain.startswith("www.") else domain
-
 def canonical_title(title: str) -> str:
     return " ".join(title.lower().replace("-", " ").replace("_", " ").split()).strip()
 
@@ -468,7 +469,7 @@ def search_all_sites(title: str) -> list[tuple[str, str, str, str]]:
     if not sites: return []
         
     merged_results = []
-    with ThreadPoolExecutor(max_workers=8) as executor: 
+    with ThreadPoolExecutor(max_workers=15) as executor: 
         future_to_site = {executor.submit(search_single_site, site, title): site for site in sites}
         for future in as_completed(future_to_site):
             try:
