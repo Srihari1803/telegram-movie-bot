@@ -155,7 +155,6 @@ def supabase_request(table: str, method: str = "GET", query: dict | None = None,
             "Authorization": f"Bearer {SUPABASE_KEY}",
             "Content-Type": "application/json",
             "Accept": "application/json",
-            # resolution=merge-duplicates fixes the primary-key conflict on POST
             "Prefer": "return=representation,resolution=merge-duplicates",
         },
     )
@@ -298,11 +297,18 @@ class LinkParser(HTMLParser):
         self.links: list[tuple[str, str]] = []
         self.current_href = ""
         self.current_text: list[str] = []
+        self.best_attr = ""
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_dict = dict(attrs)
         if tag.lower() == "a":
-            self.current_href = dict(attrs).get("href", "")
+            self.current_href = attr_dict.get("href", "")
             self.current_text = []
+            self.best_attr = attr_dict.get("title") or attr_dict.get("aria-label") or ""
+        elif tag.lower() == "img" and self.current_href:
+            alt = attr_dict.get("alt") or attr_dict.get("title")
+            if alt and len(alt) > len(self.best_attr):
+                self.best_attr = alt
 
     def handle_data(self, data: str) -> None:
         if self.current_href:
@@ -311,9 +317,11 @@ class LinkParser(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag.lower() == "a" and self.current_href:
             text = " ".join("".join(self.current_text).split())
-            self.links.append((self.current_href, text))
+            final_label = self.best_attr if (self.best_attr and len(self.best_attr) > 3) else text
+            self.links.append((self.current_href, final_label))
             self.current_href = ""
             self.current_text = []
+            self.best_attr = ""
 
 class FormParser(HTMLParser):
     def __init__(self):
@@ -416,6 +424,25 @@ def canonical_title(title: str) -> str:
 def tokenize(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", text.lower().replace("'", "").replace("\u2019", ""))
 
+def clean_movie_label(raw_label: str, query: str) -> str:
+    label = raw_label.strip()
+    
+    # Remove common junk
+    junk = ["watch now", "watch online", "download", "full movie", "streaming", "free", "hd", "4k", "1080p", "720p", "480p"]
+    for j in junk:
+        label = re.sub(rf"(?i)\b{j}\b", "", label).strip()
+        
+    # Extract year
+    year_match = re.search(r"\b(19|20)\d{2}\b", label)
+    year = f" ({year_match.group(0)})" if year_match else ""
+    
+    # Clean up messy text
+    digit_count = sum(c.isdigit() for c in label)
+    if len(label) > 40 or digit_count > 4 or not label:
+        return f"{query.title()}{year}"
+        
+    return f"{label}{year}"
+
 COMMON_SEARCH_PATHS = ["/?s={q}", "/search?q={q}", "/search/{q}", "/?search={q}", "/search?keyword={q}", "/index.php?search={q}", "/search/{q}/1.html"]
 
 def discover_search_url(base_url: str, title: str) -> list[str]:
@@ -441,26 +468,29 @@ def score_link(title: str, url: str, label: str) -> int:
         return 0
 
     parsed = urlparse(url)
-    url_path = unquote(parsed.path).lower()
-    label_lower = label.lower()
+    url_path = unquote(parsed.path).lower().strip("/")
 
+    # Absolute block for empty paths (homepages)
+    if not url_path:
+        return 0
+        
     if any(marker in url.lower() for marker in BLOCKED_URL_MARKERS):
         return 0
     if any(url_path.endswith(ext) for ext in BLOCKED_EXTENSIONS):
         return 0
 
     slug_toks = tokenize(url_path.split("/")[-1])
-    label_toks = tokenize(label_lower)
-
     slug_match = all(t in slug_toks for t in core_tokens)
+    
+    label_toks = tokenize(label.lower())
     label_match = all(t in label_toks for t in core_tokens)
 
-    if not (slug_match or label_match):
+    if not slug_match and not label_match:
         return 0
 
     score = 0
-    if slug_match: score += 50
-    if label_match: score += 30
+    if slug_match: score += 100
+    if label_match: score += 40
     
     q_years = {t for t in q_tokens if re.fullmatch(r"(?:19|20)\d{2}", t)}
     if q_years:
@@ -469,11 +499,8 @@ def score_link(title: str, url: str, label: str) -> int:
             return 0
 
     if any(x in url_path for x in ["/category/", "/genre/", "/tag/", "/page/"]):
-        score -= 40
+        score -= 100
 
-    slug_string = "-".join(core_tokens)
-    if slug_string in url_path or slug_string in label_lower:
-        score += 50
     return score
 
 def verify_page(url: str, title: str) -> str | None:
@@ -499,11 +526,6 @@ def verify_page(url: str, title: str) -> str | None:
     if any(phrase in combined_lower for phrase in SOFT_404_PHRASES):
         return None
 
-    core_tokens = [t for t in tokenize(canonical_title(title)) if t not in STOPWORDS] or tokenize(title)
-    content_tokens = set(tokenize(f"{page_title} {headings} {body[:6000]}"))
-    if core_tokens and not all(t in content_tokens for t in core_tokens):
-        return None
-
     return final_url
 
 def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str]]:
@@ -511,7 +533,6 @@ def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str]]:
     search_urls = discover_search_url(site_url, title)
     candidates = {}
     
-    # 1. Try standard internal site search
     for search_url in search_urls:
         try:
             body = fetch(search_url, timeout=SEARCH_REQUEST_TIMEOUT)
@@ -529,7 +550,6 @@ def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str]]:
         except Exception:
             continue
 
-    # 2. Fallback: Search DuckDuckGo restricted to this domain
     if not candidates:
         ddg_url = f"https://html.duckduckgo.com/html/?q=site%3A{domain}+{quote_plus(title)}"
         try:
@@ -552,7 +572,7 @@ def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str]]:
     for url, (score, label) in ranked[:3]:
         final_url = verify_page(url, title)
         if final_url:
-            results.append((domain, final_url, label[:60]))
+            results.append((domain, final_url, label))
         if len(results) >= 2:
             break
     return results
@@ -605,30 +625,41 @@ def home_markup() -> dict:
         ]
     }
 
+def disambiguation_markup(options: list[str]) -> dict:
+    keyboard = []
+    for idx, opt in enumerate(options[:10]): # Limit to 10 options
+        keyboard.append([{"text": opt[:60], "callback_data": f"disambig:{idx}"}])
+    keyboard.append([{"text": "🏠 Home", "callback_data": "home"}])
+    return {"inline_keyboard": keyboard}
+
 def result_page_markup(session: SearchSession, page: int) -> dict:
     page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
     start = page * RESULTS_PER_PAGE
     keyboard: list[list[dict]] = []
     
     for item in session.results[start:start + RESULTS_PER_PAGE]:
-        keyboard.append([{"text": f"[{item['site']}] {item['title']}"[:60], "url": item["url"]}])
+        button_text = f"[{item['site']}] {item['title']}"[:60]
+        keyboard.append([{"text": button_text, "url": item["url"]}])
 
     nav = []
     if page > 0:
-        nav.append({"text": "Previous", "callback_data": f"results:{page - 1}"})
+        nav.append({"text": "⬅️ Previous", "callback_data": f"results:{page - 1}"})
     if page + 1 < page_count:
-        nav.append({"text": "Next", "callback_data": f"results:{page + 1}"})
+        nav.append({"text": "Next ➡️", "callback_data": f"results:{page + 1}"})
     if nav:
         keyboard.append(nav)
         
-    keyboard.append([{"text": "Home", "callback_data": "home"}])
+    keyboard.append([{"text": "🏠 Home", "callback_data": "home"}])
     return {"inline_keyboard": keyboard}
 
 def result_page_text(session: SearchSession, page: int) -> str:
     page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
-    start = page * RESULTS_PER_PAGE
-    lines = [f"- {r['site']}: {r['title']}" for r in session.results[start:start + RESULTS_PER_PAGE]]
-    return f'Direct links for "{session.query}"\n\n' + "\n".join(lines) + f"\n\nPage {page + 1}/{page_count}\nTap a button below to open the movie."
+    
+    text = f'🎬 Direct links for "{session.query}"\n\n'
+    text += f"Found {len(session.results)} direct movie pages.\n"
+    text += "Tap a button below to open the movie directly.\n\n"
+    text += f"Page {page + 1}/{page_count}"
+    return text
 
 def send_result_page(chat_id: int, session: SearchSession, page: int) -> None:
     page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
@@ -776,13 +807,45 @@ def handle_message(message: dict) -> None:
         results = search_all_sites(title)
         save_history(chat_id, title, category)
 
-        if results:
-            session_results = [{"site": s, "url": u, "title": l} for s, u, l in results]
-            session = SearchSession(query=title, media_type=category, results=session_results)
-            _search_sessions[chat_id] = session
-            send_result_page(chat_id, session, 0)
-        else:
+        if not results:
             send(chat_id, "No matching titles found on any of the configured sites.")
+            return
+
+        # --- DISAMBIGUATION LOGIC ---
+        # Group by cleaned label to see if we have multiple unique movies (e.g., "Spider-Man (2002)" vs "Spider-Man (2024)")
+        grouped = {}
+        for s, u, l in results:
+            clean_label = clean_movie_label(l, title)
+            if clean_label not in grouped:
+                grouped[clean_label] = []
+            grouped[clean_label].append({"site": s, "url": u, "title": clean_label})
+
+        # If there are 2 or more unique movies, ask the user to clarify
+        if len(grouped) > 1 and len(grouped) <= 8:
+            session = SearchSession(query=title, media_type=category, results=[], page=-1) # page=-1 indicates disambiguation
+            # Flatten to store in session, but preserve the group order
+            flat_results = []
+            options = []
+            for clean_label, items in grouped.items():
+                options.append(clean_label)
+                # Store all links for this specific label
+                flat_results.append({"label": clean_label, "links": items})
+            
+            session.results = flat_results
+            _search_sessions[chat_id] = session
+            
+            send(chat_id, f'I found multiple matches for "{title}".\nWhich one did you mean?', disambiguation_markup(options))
+            return
+
+        # If only 1 unique movie, just show it
+        session_results = [
+            {"site": s, "url": u, "title": clean_movie_label(l, title)} 
+            for s, u, l in results
+        ]
+        session = SearchSession(query=title, media_type=category, results=session_results)
+        _search_sessions[chat_id] = session
+        send_result_page(chat_id, session, 0)
+
     except Exception as exc:
         LOGGER.warning("Search failed: %s", exc)
         send(chat_id, "An error occurred during search.")
@@ -822,13 +885,31 @@ def handle_callback_query(callback_query: dict) -> None:
         send(chat_id, f"Send a {media_type} title to search.")
         return
 
+    if data.startswith("disambig:"):
+        try:
+            idx = int(data.split(":", 1)[1])
+        except ValueError:
+            return
+        session = _search_sessions.get(chat_id)
+        if not session or session.page != -1:
+            send(chat_id, "Session expired. Start a new search.")
+            return
+        
+        group = session.results[idx]
+        # Create a new session for the specific links
+        new_results = group["links"]
+        new_session = SearchSession(query=group["label"], media_type=session.media_type, results=new_results)
+        _search_sessions[chat_id] = new_session
+        send_result_page(chat_id, new_session, 0)
+        return
+
     if data.startswith("results:"):
         try:
             page = int(data.split(":", 1)[1])
         except ValueError:
             return
         session = _search_sessions.get(chat_id)
-        if not session:
+        if not session or session.page == -1:
             send(chat_id, "Search results expired. Start a new search.")
             return
             
@@ -886,5 +967,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
-        LOGGER.exception("Fatal bot error")
+        LOGGER.Fatal("Fatal bot error")
         raise
