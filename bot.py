@@ -444,15 +444,6 @@ def clean_movie_label(raw_label: str, query: str) -> str:
         
     return f"{label}{year}"
 
-def encode_search_term(title: str) -> str:
-    encoded = []
-    for char in title.upper():
-        if "A" <= char <= "Z":
-            encoded.append(f"{ord(char) - 64:02d}")
-        else:
-            encoded.append(char)
-    return " ".join(encoded)
-
 COMMON_SEARCH_PATHS = ["/?s={q}", "/search?q={q}", "/search/{q}", "/?search={q}", "/search?keyword={q}", "/index.php?search={q}", "/search/{q}/1.html"]
 
 def discover_search_url(base_url: str, title: str) -> list[str]:
@@ -720,19 +711,15 @@ def handle_message(message: dict) -> None:
     if not isinstance(chat_id, int) or not text:
         return
 
-    # 1. Clean the text
+    # 1. Clean the text of invisible characters
     text = text.replace("\u200b", "").strip()
     LOGGER.info("Received message from %s: %s", chat_id, text)
     
-    # 2. Check if it's a command (matches "/command" exactly at the start)
+    # 2. Strict command parsing
     if text.startswith("/"):
-        # Extract the exact command word (ignoring @botname)
-        cmd_match = re.match(r"^/([a-zA-Z0-9_]+)", text)
-        command = cmd_match.group(1).lower() if cmd_match else ""
-        
-        # Extract argument (everything after the first space)
-        _, _, argument = text.partition(" ")
-        argument = argument.strip()
+        parts = text.split(" ", 1)
+        command = parts[0].lstrip("/").split("@")[0].lower()
+        argument = parts[1].strip() if len(parts) > 1 else ""
 
         if command in {"start", "help"}:
             send(chat_id, "🎥 Welcome to the Movie Bot!\n\nSend me a movie or TV show title to search across all configured sites.\nChoose a category below or just type a title.", home_markup())
@@ -786,11 +773,11 @@ def handle_message(message: dict) -> None:
             send(chat_id, "Bot is running.\nSearch: Direct Site Scraper\nBackend: " + ("Supabase" if supabase_enabled() else "local SQLite"))
             return
 
-        # If it's a command but not recognized
+        # If it's a command but not recognized, just ignore it or warn
         send(chat_id, "Unknown command. Just type a movie title (without a /) to search!")
         return
 
-    # 3. Normal text flow
+    # 3. Password Handler (if bot is waiting for master password)
     pending = _pending_passwords.get(chat_id)
     if pending:
         pending_command, created_at = pending
@@ -805,14 +792,12 @@ def handle_message(message: dict) -> None:
             send(chat_id, "Password required or invalid password.")
         return
 
-    # Check if user prefixed with /movie or /tv
-    parts = text.split(" ", 1)
-    if parts[0].lower() in {"/movie", "/tv"}:
-        category = parts[0].lower().replace("/", "")
-        title = parts[1].strip() if len(parts) > 1 else ""
+    # 4. Standard Movie Search
+    category = "tv" if command == "tv" else "movie"
+    if command in {"movie", "tv"}:
         _search_modes[chat_id] = category
+        title = argument
     else:
-        category = _search_modes.get(chat_id, "movie")
         title = text
 
     if not title:
@@ -827,22 +812,12 @@ def handle_message(message: dict) -> None:
     else:
         year = ""
 
-    secret_code = encode_search_term(title)
-    
+    # Clean, simple search message
     try:
-        msg_data = telegram("sendMessage", 
-                            chat_id=chat_id, 
-                            text=f"⚡ [ SYSTEM INITIATED ]\n\n🔐 Decrypting target signature:\n<code>{secret_code}</code>", 
-                            parse_mode="HTML")
+        msg_data = send(chat_id, f"🔍 Searching for \"{title}\"...")
         msg_id = msg_data.get("message_id")
-        
-        telegram("editMessageText", chat_id=chat_id, message_id=msg_id, 
-                 text=f"⚡ [ SCANNING DATABASE ]\n\n🔐 Target signature:\n<code>{secret_code}</code>\n\n🔄 Bypassing secure nodes...", 
-                 parse_mode="HTML")
-    except Exception as e:
-        LOGGER.error(f"Failed to send hacker UI: {e}")
-        msg_data = send(chat_id, f"Searching for {title}...")
-        msg_id = msg_data.get("message_id")
+    except Exception:
+        msg_id = None
 
     start_time = time.time()
 
@@ -852,10 +827,12 @@ def handle_message(message: dict) -> None:
 
         search_time = time.time() - start_time
 
-        try:
-            telegram("deleteMessage", chat_id=chat_id, message_id=msg_id)
-        except Exception:
-            pass
+        # Delete the "Searching..." message
+        if msg_id:
+            try:
+                telegram("deleteMessage", chat_id=chat_id, message_id=msg_id)
+            except Exception:
+                pass
 
         if not results:
             send(chat_id, "❌ No matching titles found on any of the configured sites.")
