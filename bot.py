@@ -1474,6 +1474,3 @@ if __name__ == "__main__":
     except Exception:
         LOGGER.exception("Fatal bot error")
         raise
-EOF
-python3 -c 'import sqlite3; c=sqlite3.connect("/home/hari/telegram_data/storage/bot.db"); c.execute("DELETE FROM cache"); c.commit(); c.close()'
-python3 -m py_compile /home/hari/telegram-movie-bot/bot.py && sudo systemctl reset-failed telegram-movie-bot.service && sudo systemctl restart telegram-movie-bot.service && sleep 6 && sudo systemctl is-active telegram-movie-bot.service
