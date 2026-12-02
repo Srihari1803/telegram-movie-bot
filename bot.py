@@ -1,5 +1,3 @@
-cp /home/hari/telegram-movie-bot/bot.py /home/hari/telegram-movie-bot/bot.py.bak
-
 cat << 'EOF' > /home/hari/telegram-movie-bot/bot.py
 """Telegram movie-search bot."""
 
@@ -33,11 +31,12 @@ TELEGRAM_API = "https://api.telegram.org/bot{}/{}"
 
 REQUEST_TIMEOUT = 12
 SEARCH_REQUEST_TIMEOUT = 5
+VERIFY_TIMEOUT = 5
 CACHE_TTL = 3600
 MAX_SEARCH_SITES = 16
 MAX_SEARCH_BATCHES = 3
 MAX_RESULTS = 10
-SEARCH_TIMEOUT = 25
+SEARCH_TIMEOUT = 28
 PASSWORD_PROMPT_TTL = 120
 MASTER_CHAT_ID = 5589716681
 
@@ -58,6 +57,23 @@ BLOCKED_URL_MARKERS = (
     "/director/", "/directors/", "/year/", "/country/",
     "/page/", "/login", "/register", "/signup", "/account",
     "/dmca", "/contact", "/privacy", "/terms", "/faq", "/about",
+    "/404", "/not-found", "/error",
+)
+SOFT_404_PHRASES = (
+    "page not found",
+    "404 not found",
+    "error 404",
+    "nothing found",
+    "no results found",
+    "no matching results",
+    "page doesn't exist",
+    "page does not exist",
+    "cannot be found",
+    "could not be found",
+    "has been removed",
+    "no longer available",
+    "file not found",
+    "oops! that page",
 )
 GENERIC_LABELS = {
     "watch", "watch now", "play", "play now", "download", "stream",
@@ -451,7 +467,60 @@ class LinkParser(HTMLParser):
             self.current_attr_label = ""
 
 
-def fetch(url: str, timeout: int = SEARCH_REQUEST_TIMEOUT) -> str:
+class PageContentParser(HTMLParser):
+    IGNORED_TAGS = {"script", "style", "noscript", "svg", "header", "nav", "footer"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.skip_depth = 0
+        self.in_title = False
+        self.in_heading = False
+        self.title_parts: list[str] = []
+        self.heading_parts: list[str] = []
+        self.body_parts: list[str] = []
+
+    def handle_starttag(
+        self,
+        tag: str,
+        _attrs: list[tuple[str, str | None]],
+    ) -> None:
+        t = tag.lower()
+        if t in self.IGNORED_TAGS:
+            self.skip_depth += 1
+        elif t == "title":
+            self.in_title = True
+        elif t in {"h1", "h2", "h3"} and self.skip_depth == 0:
+            self.in_heading = True
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self.IGNORED_TAGS and self.skip_depth > 0:
+            self.skip_depth -= 1
+        elif t == "title":
+            self.in_title = False
+        elif t in {"h1", "h2", "h3"}:
+            self.in_heading = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_title:
+            self.title_parts.append(data)
+        if self.skip_depth > 0:
+            return
+        if self.in_heading:
+            self.heading_parts.append(data)
+        self.body_parts.append(data)
+
+    def summary(self) -> tuple[str, str, str]:
+        page_title = " ".join("".join(self.title_parts).split())
+        headings = " ".join("".join(self.heading_parts).split())
+        body = " ".join("".join(self.body_parts).split())
+        return page_title, headings, body
+
+
+def fetch_with_meta(
+    url: str,
+    timeout: int = SEARCH_REQUEST_TIMEOUT,
+) -> tuple[str, str]:
     request = Request(
         url,
         headers={
@@ -462,13 +531,20 @@ def fetch(url: str, timeout: int = SEARCH_REQUEST_TIMEOUT) -> str:
                 "(KHTML, like Gecko) "
                 "Chrome/131.0.0.0 Safari/537.36"
             ),
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
         },
     )
 
     with urlopen(request, timeout=timeout) as response:
-        return response.read(512_000).decode("utf-8", errors="replace")
+        final_url = response.geturl()
+        body = response.read(512_000).decode("utf-8", errors="replace")
+        return final_url, body
+
+
+def fetch(url: str, timeout: int = SEARCH_REQUEST_TIMEOUT) -> str:
+    _, body = fetch_with_meta(url, timeout=timeout)
+    return body
 
 
 def normalise_domain(value: str) -> str:
@@ -598,11 +674,9 @@ def relevant_result(
     slug_tokens = tokenize(slugify_url_title(url))
     label_tokens = tokenize(label)
 
-    # Check if either the URL slug or link label contains all required tokens as whole words
     slug_match = bool(slug_tokens) and all(t in slug_tokens for t in core_tokens)
     label_match = bool(label_tokens) and all(t in label_tokens for t in core_tokens)
 
-    # Support compound slugs without hyphens (e.g., "spiderman" matching ["spider", "man"])
     joined_core = "".join(core_tokens)
     if not slug_match and len(joined_core) >= 5 and joined_core in "".join(slug_tokens):
         slug_match = True
@@ -610,7 +684,6 @@ def relevant_result(
     if not (slug_match or label_match):
         return False
 
-    # If the user specified a year (e.g. "Dune 2021"), ensure candidate doesn't conflict
     if query_years:
         candidate_years = {
             t for t in (slug_tokens + label_tokens)
@@ -619,14 +692,12 @@ def relevant_result(
         if candidate_years and not (query_years & candidate_years):
             return False
 
-    # Prevent single-word short titles ("It", "Up", "Run") from matching unrelated multi-word titles ("It Follows")
     if len(core_tokens) == 1 and len(core_tokens[0]) <= 3:
         cleaned_slug = strip_noise_and_years(slug_tokens)
         cleaned_label = strip_noise_and_years(label_tokens)
         if cleaned_slug != core_tokens and cleaned_label != core_tokens:
             return False
 
-    # Require multi-word queries to appear in proper token order (allowing up to 1 intervening word)
     if len(core_tokens) >= 2:
         ordered_in_slug = contains_token_sequence(
             [t for t in slug_tokens if t in core_tokens],
@@ -642,38 +713,85 @@ def relevant_result(
     return True
 
 
-def category_direct_paths(category: str, slug: str, title_query: str) -> tuple[str, ...]:
-    common = (
-        f"/?s={title_query}",
-        f"/search?q={title_query}",
-        f"/search/{slug}",
-        f"/search/{title_query}",
-        f"/search?query={title_query}",
-        f"/?q={title_query}",
-    )
-    by_category = {
-        "movie": (
-            f"/movie/{slug}",
-            f"/movies/{slug}",
-            f"/film/{slug}",
-            f"/watch/{slug}",
-        ),
-        "tv": (
-            f"/tv/{slug}",
-            f"/series/{slug}",
-            f"/show/{slug}",
-            f"/watch/{slug}",
-        ),
-        "anime": (
-            f"/anime/{slug}",
-            f"/watch/{slug}",
-        ),
-        "game": (
-            f"/game/{slug}",
-            f"/games/{slug}",
-        ),
-    }
-    return common + by_category.get(category, by_category["movie"])
+def verify_candidate_page(
+    url: str,
+    clean_title: str,
+    fallback_label: str,
+) -> tuple[str, str] | None:
+    """Fetch the candidate URL and confirm it is a real content page, not a 404 or logo-only SPA shell."""
+    try:
+        final_url, raw_html = fetch_with_meta(url, timeout=VERIFY_TIMEOUT)
+    except (HTTPError, URLError, TimeoutError, ValueError):
+        return None
+
+    final_lower = final_url.lower()
+    if any(marker in final_lower for marker in BLOCKED_URL_MARKERS):
+        return None
+    if not urlparse(final_url).path.strip("/") and not urlparse(final_url).query:
+        return None
+
+    parser = PageContentParser()
+    parser.feed(raw_html)
+    page_title, headings, body = parser.summary()
+
+    # Reject empty SPA shells ("just the website logo") and parked pages
+    if len(body) < 250:
+        return None
+
+    combined_lower = f"{page_title} {headings} {body[:3000]}".lower()
+    if any(phrase in combined_lower for phrase in SOFT_404_PHRASES):
+        return None
+
+    q_tokens = title_tokens(clean_title)
+    core_tokens = [
+        t for t in q_tokens
+        if t not in STOPWORDS and not re.fullmatch(r"(?:19|20)\d{2}", t)
+    ] or q_tokens
+
+    content_tokens = set(tokenize(f"{page_title} {headings} {body[:6000]}"))
+    if not all(t in content_tokens for t in core_tokens):
+        return None
+
+    best_label = fallback_label
+    if fallback_label.lower() in GENERIC_LABELS or fallback_label == clean_title:
+        if headings and all(t in tokenize(headings) for t in core_tokens):
+            best_label = headings[:120]
+        elif page_title and all(t in tokenize(page_title) for t in core_tokens):
+            best_label = page_title[:120]
+
+    return (final_url, best_label[:120])
+
+
+def fetch_wp_api_candidates(
+    base_url: str,
+    domain: str,
+    clean_title: str,
+    title_query: str,
+) -> list[tuple[str, str]]:
+    """Query WordPress REST search API (works even on JS-rendered WP themes)."""
+    found: list[tuple[str, str]] = []
+    api_url = f"{base_url}/wp-json/wp/v2/search?search={title_query}&per_page=10"
+    try:
+        raw = fetch(api_url, timeout=SEARCH_REQUEST_TIMEOUT)
+        items = json.loads(raw)
+    except (HTTPError, URLError, TimeoutError, ValueError, json.JSONDecodeError):
+        return found
+
+    if not isinstance(items, list):
+        return found
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_url = item.get("url")
+        item_title = html.unescape(str(item.get("title") or clean_title)).strip()
+        if (
+            isinstance(item_url, str)
+            and item_url.startswith(("http://", "https://"))
+            and normalise_domain(item_url) == domain
+        ):
+            found.append((item_url, item_title[:120]))
+    return found
 
 
 def search_site(
@@ -681,6 +799,8 @@ def search_site(
     title: str,
     category: str,
 ) -> list[tuple[str, str]]:
+    del category
+
     domain = normalise_domain(site)
     base_url = site.rstrip("/")
     clean_title = canonical_title(title)
@@ -689,7 +809,6 @@ def search_site(
     query = quote_plus(f'site:{domain} "{clean_title}"')
 
     candidates: dict[str, str] = {}
-    verified: list[tuple[str, str]] = []
 
     def add_candidate(raw_url: str, raw_label: str) -> None:
         if not raw_url.startswith(("http://", "https://")):
@@ -699,42 +818,49 @@ def search_site(
         if raw_url.rstrip("/") == base_url:
             return
         label = (raw_label or clean_title)[:120]
+        if not relevant_result(clean_title, raw_url, label):
+            return
         if raw_url not in candidates or (
             candidates[raw_url] == clean_title and label != clean_title
         ):
             candidates[raw_url] = label
 
-    # 1. Try direct site search and category slug URLs first (fastest & avoids search-engine CAPTCHAs)
-    for path in category_direct_paths(category, slug, title_query):
-        search_url = f"{base_url}{path}"
-        try:
-            parser = LinkParser()
-            page_body = fetch(search_url, timeout=SEARCH_REQUEST_TIMEOUT)
-            parser.feed(page_body)
-        except (HTTPError, URLError, TimeoutError, ValueError) as exc:
-            LOGGER.debug("Direct search failed for %s: %s", search_url, exc)
-            continue
+    # 1. WordPress JSON API search (bypasses JS rendering on WP movie/anime sites)
+    for item_url, item_title in fetch_wp_api_candidates(
+        base_url,
+        domain,
+        clean_title,
+        title_query,
+    ):
+        add_candidate(item_url, item_title)
 
-        for href, text in parser.links:
-            add_candidate(urljoin(search_url, href), text)
+    # 2. Direct site search pages (only extract real <a href> result links, never guessed slugs)
+    if not candidates:
+        direct_search_urls = (
+            f"{base_url}/?s={title_query}",
+            f"{base_url}/search?q={title_query}",
+            f"{base_url}/search/{slug}",
+            f"{base_url}/search/{title_query}",
+            f"{base_url}/search?query={title_query}",
+            f"{base_url}/?q={title_query}",
+        )
+        for search_url in direct_search_urls:
+            try:
+                parser = LinkParser()
+                page_body = fetch(search_url, timeout=SEARCH_REQUEST_TIMEOUT)
+                parser.feed(page_body)
+            except (HTTPError, URLError, TimeoutError, ValueError) as exc:
+                LOGGER.debug("Direct search failed for %s: %s", search_url, exc)
+                continue
 
-        if (
-            not any(m in search_url.lower() for m in BLOCKED_URL_MARKERS)
-            and relevant_result(clean_title, search_url, clean_title)
-            and any(t in tokenize(page_body[:100_000]) for t in title_tokens(clean_title))
-        ):
-            add_candidate(search_url, clean_title)
+            for href, text in parser.links:
+                add_candidate(urljoin(search_url, href), text)
 
-        verified = [
-            (url, lbl)
-            for url, lbl in candidates.items()
-            if relevant_result(clean_title, url, lbl)
-        ]
-        if verified:
-            break
+            if candidates:
+                break
 
-    # 2. Fall back to lightweight web search endpoints only if direct site search found no verified match
-    if not verified:
+    # 3. Search engine fallback using site:domain
+    if not candidates:
         search_urls = (
             f"https://www.bing.com/search?format=rss&q={query}",
             f"https://lite.duckduckgo.com/lite/?q={query}",
@@ -754,12 +880,7 @@ def search_site(
                 absolute = unwrap_redirect(urljoin(search_url, href))
                 add_candidate(absolute, text)
 
-            verified = [
-                (url, lbl)
-                for url, lbl in candidates.items()
-                if relevant_result(clean_title, url, lbl)
-            ]
-            if verified:
+            if candidates:
                 break
 
     q_tokens = title_tokens(clean_title)
@@ -785,8 +906,20 @@ def search_site(
         score -= len(slug_toks)
         return (score, -len(url), url)
 
-    ranked = sorted(verified, key=result_rank, reverse=True)
-    return ranked[:3]
+    ranked = sorted(candidates.items(), key=result_rank, reverse=True)
+
+    # 4. Verify top candidate pages actually open to real content (not 404 or logo-only SPA shell)
+    verified: list[tuple[str, str]] = []
+    seen_final: set[str] = set()
+    for cand_url, cand_label in ranked[:5]:
+        checked = verify_candidate_page(cand_url, clean_title, cand_label)
+        if checked and checked[0] not in seen_final:
+            seen_final.add(checked[0])
+            verified.append(checked)
+        if len(verified) >= 2:
+            break
+
+    return verified
 
 
 def search(
@@ -877,467 +1010,4 @@ def search(
                 LOGGER.warning("Supabase cache write failed: %s", exc)
 
         connection.execute(
-            "INSERT OR REPLACE INTO cache (query,response,created_at) "
-            "VALUES(?,?,?)",
-            (key, json.dumps(results), int(time.time())),
-        )
-        connection.commit()
-
-    connection.close()
-    return results
-
-
-def telegram(
-    method: str,
-    **params: object,
-) -> object:
-    request = Request(
-        TELEGRAM_API.format(BOT_TOKEN, method),
-        data=json.dumps(params).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-
-    api_timeout = max(
-        REQUEST_TIMEOUT + 20,
-        int(params.get("timeout", 0)) + 20,
-    )
-
-    with urlopen(request, timeout=api_timeout) as response:
-        payload = json.loads(response.read().decode())
-
-    if not payload.get("ok"):
-        raise RuntimeError(
-            payload.get("description", "Telegram API request failed")
-        )
-
-    return payload.get("result")
-
-
-def send(
-    chat_id: int,
-    text: str,
-    reply_markup: dict | None = None,
-) -> None:
-    params: dict[str, object] = {
-        "chat_id": chat_id,
-        "text": text,
-        "disable_web_page_preview": True,
-    }
-
-    if reply_markup is not None:
-        params["reply_markup"] = reply_markup
-
-    telegram("sendMessage", **params)
-
-
-def result_page_markup(
-    chat_id: int,
-    page: int,
-    page_count: int,
-) -> dict:
-    del chat_id
-    buttons: list[dict] = []
-    if page > 0:
-        buttons.append(
-            {
-                "text": "Previous",
-                "callback_data": f"results:{page - 1}",
-            }
-        )
-    if page + 1 < page_count:
-        buttons.append(
-            {
-                "text": "Next",
-                "callback_data": f"results:{page + 1}",
-            }
-        )
-    return {"inline_keyboard": [buttons]} if buttons else {}
-
-
-def send_result_page(
-    chat_id: int,
-    results: list[tuple[str, str]],
-    page: int,
-) -> None:
-    page_size = 5
-    page_count = (len(results) + page_size - 1) // page_size
-    page = max(0, min(page, page_count - 1))
-    start = page * page_size
-    current = results[start:start + page_size]
-
-    text = "\n\n".join(
-        f"{escape(label)}\n{url}"
-        for url, label in current
-    )
-    text += f"\n\nPage {page + 1}/{page_count}"
-
-    markup = result_page_markup(chat_id, page, page_count)
-    send(chat_id, text, markup if markup else None)
-
-
-def escape(text: str) -> str:
-    return html.escape(text, quote=False)
-
-
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(b"ok\n")
-
-    def log_message(self, *_args: object) -> None:
-        return
-
-
-def start_health_server() -> None:
-    try:
-        port = int(os.getenv("PORT", "8080"))
-        server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
-        LOGGER.info("Health server listening on port %d", port)
-        server.serve_forever()
-    except (OSError, ValueError) as exc:
-        LOGGER.error("Health server failed: %s", exc)
-
-
-def delete_for_master(
-    chat_id: int,
-    command: str,
-) -> None:
-    scope = {
-        "deletecache": "cache",
-        "deletestorage": "storage",
-        "deleteall": "all",
-    }[command]
-
-    if supabase_enabled():
-        try:
-            delete_remote(scope)
-        except Exception as exc:
-            LOGGER.error("Remote delete failed: %s", exc)
-            send(chat_id, "Remote deletion failed.")
-            return
-
-    try:
-        delete_local(scope)
-    except sqlite3.Error as exc:
-        LOGGER.error("Local delete failed: %s", exc)
-        send(chat_id, "Local deletion failed.")
-        return
-
-    send(chat_id, "Deletion completed.")
-
-
-def category_command(command: str) -> str:
-    return {
-        "movie": "movie",
-        "tv": "tv",
-        "anime": "anime",
-        "game": "game",
-    }.get(command, "movie")
-
-
-def public_commands() -> list[dict[str, str]]:
-    return [
-        {"command": "start", "description": "Show help"},
-        {"command": "movie", "description": "Search for a movie"},
-        {"command": "tv", "description": "Search for a TV show"},
-        {"command": "anime", "description": "Search for anime"},
-        {"command": "game", "description": "Search for a game"},
-        {"command": "sites", "description": "Show configured sites"},
-        {"command": "favorites", "description": "Show favorites"},
-        {"command": "history", "description": "Show search history"},
-    ]
-
-
-def handle_message(message: dict) -> None:
-    chat = message.get("chat", {})
-    chat_id = chat.get("id")
-    text = (message.get("text") or "").strip()
-
-    if not isinstance(chat_id, int) or not text:
-        return
-
-    LOGGER.info("Received message from %s: %s", chat_id, text[:200])
-
-    command, _, argument = text.partition(" ")
-    command = command.lstrip("/").split("@", 1)[0].lower()
-
-    pending = _pending_passwords.get(chat_id)
-    if pending:
-        pending_command, created_at = pending
-
-        if time.time() - created_at >= PASSWORD_PROMPT_TTL:
-            _pending_passwords.pop(chat_id, None)
-            send(chat_id, "Password prompt expired.")
-            return
-
-        _pending_passwords.pop(chat_id, None)
-
-        if hmac.compare_digest(text, MASTER_DELETE_PASSWORD):
-            delete_for_master(chat_id, pending_command)
-        else:
-            send(chat_id, "Password required or invalid password.")
-        return
-
-    if command in {"start", "help"}:
-        send(
-            chat_id,
-            "Send a title or use /movie, /tv, /anime, or "
-            "/game followed by a title.\n"
-            "Example: /movie Inception",
-        )
-        return
-
-    if command == "sites":
-        counts = ", ".join(
-            f"{key}: {len(value)}"
-            for key, value in SITES.items()
-        )
-        send(chat_id, f"Configured search sites: {counts or 'none'}")
-        return
-
-    if command == "favorites":
-        rows = list_favorites(chat_id)
-        reply = "\n".join(
-            f"{escape(title)}\n{url}"
-            for title, url in rows
-        ) or "No favorites yet."
-        send(chat_id, reply)
-        return
-
-    if command == "history":
-        rows = list_history(chat_id)
-        reply = "\n".join(
-            f"{escape(category)}: {escape(title)}"
-            for title, category in rows
-        ) or "No search history yet."
-        send(chat_id, reply)
-        return
-
-    if command == "favorite":
-        if "|" not in argument:
-            send(chat_id, "Usage: /favorite <title> | <url>")
-            return
-
-        title, url = (part.strip() for part in argument.split("|", 1))
-
-        if not title or not valid_site(url):
-            send(chat_id, "Provide a title and valid http(s) URL.")
-            return
-
-        save_favorite(chat_id, title, url)
-        send(chat_id, "Saved to favorites.")
-        return
-
-    if command in {"deletecache", "deletestorage", "deleteall"}:
-        if chat_id != MASTER_CHAT_ID:
-            send(chat_id, "This command is restricted.")
-            return
-
-        if not argument.strip():
-            _pending_passwords[chat_id] = (command, time.time())
-            send(chat_id, "Send the password in your next message.")
-            return
-
-        if not hmac.compare_digest(argument.strip(), MASTER_DELETE_PASSWORD):
-            send(chat_id, "Password required or invalid password.")
-            return
-
-        delete_for_master(chat_id, command)
-        return
-
-    if command == "masterstatus":
-        if chat_id != MASTER_CHAT_ID:
-            return
-        send(
-            chat_id,
-            "Bot is running.\n"
-            f"Sites: {sum(map(len, SITES.values()))}\n"
-            "Backend: "
-            + ("Supabase" if supabase_enabled() else "local SQLite"),
-        )
-        return
-
-    category = (
-        category_command(command)
-        if command in {"movie", "tv", "anime", "game"}
-        else "movie"
-    )
-
-    title = (
-        argument.strip()
-        if command in {"movie", "tv", "anime", "game"}
-        else text
-    )
-
-    if not title:
-        send(chat_id, f"Usage: /{category} <title>")
-        return
-
-    send(chat_id, f"Searching for {title}...")
-
-    try:
-        results = search(title, category)
-        save_history(chat_id, title, category)
-
-        if results:
-            _search_pages[chat_id] = (results, 0)
-            send_result_page(chat_id, results, 0)
-        else:
-            send(
-                chat_id,
-                "No matching links found. Try a different title.",
-            )
-
-    except Exception as exc:
-        LOGGER.warning("Search failed: %s", exc)
-        send(chat_id, "The search service is temporarily unavailable.")
-
-
-def handle_callback_query(callback_query: dict) -> None:
-    callback_id = callback_query.get("id")
-    data = callback_query.get("data") or ""
-    message = callback_query.get("message", {})
-    chat_id = message.get("chat", {}).get("id")
-
-    if not isinstance(chat_id, int):
-        return
-
-    if callback_id:
-        try:
-            telegram("answerCallbackQuery", callback_query_id=callback_id)
-        except Exception as exc:
-            LOGGER.warning("Could not answer callback query: %s", exc)
-
-    if not data.startswith("results:"):
-        return
-
-    try:
-        page = int(data.split(":", 1)[1])
-    except ValueError:
-        return
-
-    state = _search_pages.get(chat_id)
-    if not state:
-        send(chat_id, "Search results expired.")
-        return
-
-    results, _old_page = state
-    page_size = 5
-    page_count = (len(results) + page_size - 1) // page_size
-    page = max(0, min(page, page_count - 1))
-    _search_pages[chat_id] = (results, page)
-
-    message_id = message.get("message_id")
-    if isinstance(message_id, int):
-        start = page * page_size
-        current = results[start:start + page_size]
-        text = "\n\n".join(
-            f"{escape(label)}\n{url}"
-            for url, label in current
-        )
-        text += f"\n\nPage {page + 1}/{page_count}"
-        markup = result_page_markup(chat_id, page, page_count)
-        try:
-            telegram(
-                "editMessageText",
-                chat_id=chat_id,
-                message_id=message_id,
-                text=text,
-                disable_web_page_preview=True,
-                reply_markup=markup if markup else None,
-            )
-            return
-        except Exception as exc:
-            LOGGER.warning("Could not edit result page: %s", exc)
-
-    send_result_page(chat_id, results, page)
-
-
-def main() -> None:
-    logging.basicConfig(
-        level=os.getenv("LOG_LEVEL", "INFO").upper(),
-        format="%(asctime)s | %(levelname)s | %(message)s",
-    )
-
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN is missing")
-
-    if not supabase_enabled():
-        db().close()
-
-    threading.Thread(
-        target=start_health_server,
-        daemon=True,
-        name="health",
-    ).start()
-
-    try:
-        telegram(
-            "setMyCommands",
-            scope={"type": "default"},
-            commands=public_commands(),
-        )
-    except (
-        HTTPError,
-        URLError,
-        TimeoutError,
-        RuntimeError,
-        json.JSONDecodeError,
-    ) as exc:
-        LOGGER.warning("Could not publish Telegram commands: %s", exc)
-
-    offset = 0
-
-    while True:
-        try:
-            updates = telegram(
-                "getUpdates",
-                offset=offset,
-                timeout=45,
-                allowed_updates=["message", "callback_query"],
-            )
-
-            for update in updates or []:
-                update_id = update["update_id"]
-                try:
-                    if "callback_query" in update:
-                        handle_callback_query(update["callback_query"])
-                    else:
-                        handle_message(update.get("message", {}))
-                except Exception as exc:
-                    LOGGER.exception("Failed to handle update %s", update_id)
-                    message = update.get("message", {})
-                    chat_id = message.get("chat", {}).get("id")
-                    if isinstance(chat_id, int):
-                        try:
-                            send(
-                                chat_id,
-                                "The bot encountered an error. Please try again.",
-                            )
-                        except Exception:
-                            LOGGER.exception("Could not send update failure reply")
-                finally:
-                    offset = update_id + 1
-
-        except (
-            HTTPError,
-            URLError,
-            TimeoutError,
-            RuntimeError,
-            json.JSONDecodeError,
-        ) as exc:
-            LOGGER.warning("Polling failed: %s", exc)
-            time.sleep(5)
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        LOGGER.exception("Fatal bot error")
-        raise
-EOF
-
-python3 -m py_compile /home/hari/telegram-movie-bot/bot.py && sudo systemctl restart telegram-movie-bot.service && sudo systemctl is-active telegram-movie-bot.service
+            "INSERT OR REPLACE INTO cache (query
