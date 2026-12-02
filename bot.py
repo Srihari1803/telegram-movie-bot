@@ -1,4 +1,4 @@
-"""Telegram movie-search bot."""
+"""Telegram movie-search bot with Poster support."""
 
 from __future__ import annotations
 
@@ -29,16 +29,14 @@ LOGGER = logging.getLogger("telegram-movie-bot")
 TELEGRAM_API = "https://api.telegram.org/bot{}/{}"
 
 REQUEST_TIMEOUT = 12
-SEARCH_REQUEST_TIMEOUT = 4  # Reduced so slow sites don't block the search
-VERIFY_TIMEOUT = 4
+SEARCH_REQUEST_TIMEOUT = 5
+VERIFY_TIMEOUT = 5
 CACHE_TTL = 3600
 PASSWORD_PROMPT_TTL = 120
 MASTER_CHAT_ID = 5589716681
 RESULTS_PER_PAGE = 5
 
-STOPWORDS = {
-    "a", "an", "the", "of", "and", "in", "on", "at", "to", "for", "with", "by",
-}
+STOPWORDS = {"a", "an", "the", "of", "and", "in", "on", "at", "to", "for", "with", "by"}
 NOISE_TOKENS = {
     "watch", "online", "free", "full", "movie", "movies", "film", "films",
     "series", "season", "episode", "hd", "fhd", "uhd", "4k", "1080p", "720p",
@@ -60,11 +58,10 @@ BLOCKED_EXTENSIONS = (
     ".css", ".js", ".json", ".xml", ".woff", ".woff2", ".ttf", ".pdf"
 )
 SOFT_404_PHRASES = (
-    "page not found", "404 not found", "error 404",
-    "nothing found", "no results found", "no matching results",
-    "page doesn't exist", "page does not exist", "cannot be found",
-    "could not be found", "has been removed", "no longer available",
-    "file not found", "oops! that page",
+    "page not found", "404 not found", "error 404", "nothing found",
+    "no results found", "no matching results", "page doesn't exist",
+    "page does not exist", "cannot be found", "could not be found",
+    "has been removed", "no longer available", "file not found", "oops! that page",
 )
 
 def load_env() -> None:
@@ -94,6 +91,7 @@ class SearchSession:
     results: list[dict]
     page: int = 0
     search_time: float = 0.0
+    cover_img: str = ""
 
 _search_sessions: dict[int, SearchSession] = {}
 _search_modes: dict[int, str] = {}
@@ -105,19 +103,9 @@ def db() -> sqlite3.Connection:
     connection = sqlite3.connect(DB_FILE, timeout=10)
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute("PRAGMA synchronous=NORMAL")
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS history "
-        "(chat_id INTEGER, title TEXT, category TEXT, created_at INTEGER)"
-    )
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS favorites "
-        "(chat_id INTEGER, title TEXT, url TEXT, created_at INTEGER, "
-        "PRIMARY KEY(chat_id, title, url))"
-    )
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS cache "
-        "(query TEXT PRIMARY KEY, response TEXT, created_at INTEGER)"
-    )
+    connection.execute("CREATE TABLE IF NOT EXISTS history (chat_id INTEGER, title TEXT, category TEXT, created_at INTEGER)")
+    connection.execute("CREATE TABLE IF NOT EXISTS favorites (chat_id INTEGER, title TEXT, url TEXT, created_at INTEGER, PRIMARY KEY(chat_id, title, url))")
+    connection.execute("CREATE TABLE IF NOT EXISTS cache (query TEXT PRIMARY KEY, response TEXT, created_at INTEGER)")
     connection.commit()
     return connection
 
@@ -140,6 +128,7 @@ def load_sites() -> dict[str, list[str]]:
     }
 
 SITES = load_sites()
+ALL_SITE_DOMAINS = set(normalise_domain(url) for urls in SITES.values() for url in urls)
 
 def supabase_request(table: str, method: str = "GET", query: dict | None = None, payload: object = None) -> list[dict]:
     if not supabase_enabled():
@@ -163,87 +152,25 @@ def supabase_request(table: str, method: str = "GET", query: dict | None = None,
         result = json.loads(response.read().decode() or "[]")
     return result if isinstance(result, list) else []
 
-def remote_cache_get(key: str) -> object | None:
-    rows = supabase_request("bot_cache", query={"query": f"eq.{key}", "select": "response,created_at", "limit": "1"})
-    if not rows or int(time.time()) - int(rows[0]["created_at"]) >= CACHE_TTL:
-        return None
-    return rows[0]["response"]
-
-def remote_cache_put(key: str, results: object) -> None:
-    if results is not None:
-        supabase_request(
-            "bot_cache", method="POST",
-            payload={"query": key, "response": results, "created_at": int(time.time())}
-        )
-
-def cached_payload(key: str) -> object | None:
-    if supabase_enabled():
-        try:
-            cached = remote_cache_get(key)
-            if cached is not None:
-                return cached
-        except Exception as exc:
-            LOGGER.warning("Supabase cache read failed: %s", exc)
-
-    connection = db()
-    row = connection.execute("SELECT response,created_at FROM cache WHERE query=?", (key,)).fetchone()
-    connection.close()
-
-    if not row or int(time.time()) - int(row[1]) >= CACHE_TTL:
-        return None
-    try:
-        return json.loads(row[0])
-    except json.JSONDecodeError:
-        return None
-
-def store_cached_payload(key: str, payload: object) -> None:
-    if supabase_enabled():
-        try:
-            remote_cache_put(key, payload)
-        except Exception as exc:
-            LOGGER.warning("Supabase cache write failed: %s", exc)
-
-    connection = db()
-    connection.execute(
-        "INSERT OR REPLACE INTO cache (query,response,created_at) VALUES(?,?,?)",
-        (key, json.dumps(payload), int(time.time())),
-    )
-    connection.commit()
-    connection.close()
-
 def save_history(chat_id: int, title: str, category: str) -> None:
     if supabase_enabled():
         try:
-            supabase_request(
-                "bot_history", method="POST",
-                payload={"chat_id": chat_id, "title": title, "category": category, "created_at": int(time.time())}
-            )
+            supabase_request("bot_history", method="POST", payload={"chat_id": chat_id, "title": title, "category": category, "created_at": int(time.time())})
             return
-        except Exception as exc:
-            LOGGER.warning("Remote history save failed: %s", exc)
+        except Exception: pass
     connection = db()
-    connection.execute(
-        "INSERT INTO history(chat_id,title,category,created_at) VALUES(?,?,?,?)",
-        (chat_id, title, category, int(time.time())),
-    )
+    connection.execute("INSERT INTO history(chat_id,title,category,created_at) VALUES(?,?,?,?)", (chat_id, title, category, int(time.time())))
     connection.commit()
     connection.close()
 
 def save_favorite(chat_id: int, title: str, url: str) -> None:
     if supabase_enabled():
         try:
-            supabase_request(
-                "bot_favorites", method="POST",
-                payload={"chat_id": chat_id, "title": title, "url": url, "created_at": int(time.time())}
-            )
+            supabase_request("bot_favorites", method="POST", payload={"chat_id": chat_id, "title": title, "url": url, "created_at": int(time.time())})
             return
-        except Exception as exc:
-            LOGGER.warning("Remote favorite save failed: %s", exc)
+        except Exception: pass
     connection = db()
-    connection.execute(
-        "INSERT OR IGNORE INTO favorites (chat_id,title,url,created_at) VALUES(?,?,?,?)",
-        (chat_id, title, url, int(time.time())),
-    )
+    connection.execute("INSERT OR IGNORE INTO favorites (chat_id,title,url,created_at) VALUES(?,?,?,?)", (chat_id, title, url, int(time.time())))
     connection.commit()
     connection.close()
 
@@ -252,8 +179,7 @@ def list_favorites(chat_id: int) -> list[tuple[str, str]]:
         try:
             rows = supabase_request("bot_favorites", query={"chat_id": f"eq.{chat_id}", "select": "title,url", "order": "created_at.desc", "limit": "20"})
             return [(r["title"], r["url"]) for r in rows]
-        except Exception as exc:
-            LOGGER.warning("Remote favorites failed: %s", exc)
+        except Exception: pass
     connection = db()
     rows = connection.execute("SELECT title,url FROM favorites WHERE chat_id=? ORDER BY created_at DESC LIMIT 20", (chat_id,)).fetchall()
     connection.close()
@@ -264,8 +190,7 @@ def list_history(chat_id: int) -> list[tuple[str, str]]:
         try:
             rows = supabase_request("bot_history", query={"chat_id": f"eq.{chat_id}", "select": "title,category", "order": "created_at.desc", "limit": "20"})
             return [(r["title"], r["category"]) for r in rows]
-        except Exception as exc:
-            LOGGER.warning("Remote history failed: %s", exc)
+        except Exception: pass
     connection = db()
     rows = connection.execute("SELECT title,category FROM history WHERE chat_id=? ORDER BY created_at DESC LIMIT 20", (chat_id,)).fetchall()
     connection.close()
@@ -280,8 +205,7 @@ def delete_local(scope: str) -> None:
     connection.close()
 
 def delete_remote(scope: str) -> None:
-    if not supabase_enabled():
-        return
+    if not supabase_enabled(): return
     if scope in {"storage", "all"}:
         supabase_request("bot_history", method="DELETE", query={"id": "not.is.null"})
         supabase_request("bot_favorites", method="DELETE", query={"id": "not.is.null"})
@@ -289,16 +213,17 @@ def delete_remote(scope: str) -> None:
         supabase_request("bot_cache", method="DELETE", query={"query": "not.is.null"})
 
 # ---------------------------------------------------------------------------
-# Scraper Logic
+# Scraper Logic (Now with Poster Extraction)
 # ---------------------------------------------------------------------------
 
 class LinkParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
-        self.links: list[tuple[str, str]] = []
+        self.links: list[tuple[str, str, str]] = [] # (href, text, img_src)
         self.current_href = ""
         self.current_text: list[str] = []
         self.best_attr = ""
+        self.best_img = ""
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_dict = dict(attrs)
@@ -306,10 +231,16 @@ class LinkParser(HTMLParser):
             self.current_href = attr_dict.get("href", "")
             self.current_text = []
             self.best_attr = attr_dict.get("title") or attr_dict.get("aria-label") or ""
+            self.best_img = ""
         elif tag.lower() == "img" and self.current_href:
             alt = attr_dict.get("alt") or attr_dict.get("title")
             if alt and len(alt) > len(self.best_attr):
                 self.best_attr = alt
+            
+            # Extract image URL (checks standard and lazy-loaded attributes)
+            src = attr_dict.get("src") or attr_dict.get("data-src") or attr_dict.get("data-original") or attr_dict.get("data-lazy-src")
+            if src and not src.startswith("data:") and len(src) > 5:
+                self.best_img = src
 
     def handle_data(self, data: str) -> None:
         if self.current_href:
@@ -319,10 +250,11 @@ class LinkParser(HTMLParser):
         if tag.lower() == "a" and self.current_href:
             text = " ".join("".join(self.current_text).split())
             final_label = self.best_attr if (self.best_attr and len(self.best_attr) > 3) else text
-            self.links.append((self.current_href, final_label))
+            self.links.append((self.current_href, final_label, self.best_img))
             self.current_href = ""
             self.current_text = []
             self.best_attr = ""
+            self.best_img = ""
 
 class FormParser(HTMLParser):
     def __init__(self):
@@ -366,29 +298,20 @@ class PageContentParser(HTMLParser):
 
     def handle_starttag(self, tag: str, _attrs) -> None:
         t = tag.lower()
-        if t in self.IGNORED_TAGS:
-            self.skip_depth += 1
-        elif t == "title":
-            self.in_title = True
-        elif t in {"h1", "h2", "h3"} and self.skip_depth == 0:
-            self.in_heading = True
+        if t in self.IGNORED_TAGS: self.skip_depth += 1
+        elif t == "title": self.in_title = True
+        elif t in {"h1", "h2", "h3"} and self.skip_depth == 0: self.in_heading = True
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in self.IGNORED_TAGS and self.skip_depth > 0:
-            self.skip_depth -= 1
-        elif t == "title":
-            self.in_title = False
-        elif t in {"h1", "h2", "h3"}:
-            self.in_heading = False
+        if t in self.IGNORED_TAGS and self.skip_depth > 0: self.skip_depth -= 1
+        elif t == "title": self.in_title = False
+        elif t in {"h1", "h2", "h3"}: self.in_heading = False
 
     def handle_data(self, data: str) -> None:
-        if self.in_title:
-            self.title_parts.append(data)
-        if self.skip_depth > 0:
-            return
-        if self.in_heading:
-            self.heading_parts.append(data)
+        if self.in_title: self.title_parts.append(data)
+        if self.skip_depth > 0: return
+        if self.in_heading: self.heading_parts.append(data)
         self.body_parts.append(data)
 
     def summary(self) -> tuple[str, str, str]:
@@ -430,18 +353,14 @@ def extract_years(text: str) -> set[str]:
 
 def clean_movie_label(raw_label: str, query: str) -> str:
     label = raw_label.strip()
-    
     junk = ["watch now", "watch online", "download", "full movie", "streaming", "free", "hd", "4k", "1080p", "720p", "480p"]
     for j in junk:
         label = re.sub(rf"(?i)\b{j}\b", "", label).strip()
-        
     year_match = re.search(r"\b(19|20)\d{2}\b", label)
     year = f" ({year_match.group(0)})" if year_match else ""
-    
     digit_count = sum(c.isdigit() for c in label)
     if len(label) > 40 or digit_count > 4 or not label:
         return f"{query.title()}{year}"
-        
     return f"{label}{year}"
 
 COMMON_SEARCH_PATHS = ["/?s={q}", "/search?q={q}", "/search/{q}", "/?search={q}", "/search?keyword={q}", "/index.php?search={q}", "/search/{q}/1.html"]
@@ -458,26 +377,19 @@ def discover_search_url(base_url: str, title: str) -> list[str]:
             action_url = urljoin(base_url, action) if action else base_url
             sep = "&" if "?" in action_url else "?"
             urls.insert(0, f"{action_url}{sep}{input_name}={query}")
-    except Exception:
-        pass
+    except Exception: pass
     return urls
 
 def score_link(title: str, url: str, label: str) -> int:
     q_tokens = tokenize(canonical_title(title))
     core_tokens = [t for t in q_tokens if t not in STOPWORDS] or q_tokens
-    if not core_tokens:
-        return 0
+    if not core_tokens: return 0
 
     parsed = urlparse(url)
     url_path = unquote(parsed.path).lower().strip("/")
 
-    if not url_path:
-        return 0
-        
-    if any(marker in url.lower() for marker in BLOCKED_URL_MARKERS):
-        return 0
-    if any(url_path.endswith(ext) for ext in BLOCKED_EXTENSIONS):
-        return 0
+    if not url_path or any(marker in url.lower() for marker in BLOCKED_URL_MARKERS): return 0
+    if any(url_path.endswith(ext) for ext in BLOCKED_EXTENSIONS): return 0
 
     slug_toks = tokenize(url_path.split("/")[-1])
     slug_match = all(t in slug_toks for t in core_tokens)
@@ -485,8 +397,7 @@ def score_link(title: str, url: str, label: str) -> int:
     label_toks = tokenize(label.lower())
     label_match = all(t in label_toks for t in core_tokens)
 
-    if not slug_match and not label_match:
-        return 0
+    if not slug_match and not label_match: return 0
 
     score = 0
     if slug_match: score += 100
@@ -495,105 +406,99 @@ def score_link(title: str, url: str, label: str) -> int:
     q_years = {t for t in q_tokens if re.fullmatch(r"(?:19|20)\d{2}", t)}
     if q_years:
         cand_years = {t for t in (slug_toks + label_toks) if re.fullmatch(r"(?:19|20)\d{2}", t)}
-        if cand_years and not (q_years & cand_years):
-            return 0
+        if cand_years and not (q_years & cand_years): return 0
 
-    if any(x in url_path for x in ["/category/", "/genre/", "/tag/", "/page/"]):
-        score -= 100
-
+    if any(x in url_path for x in ["/category/", "/genre/", "/tag/", "/page/"]): score -= 100
     return score
 
 def verify_page(url: str, title: str) -> str | None:
     try:
         final_url, raw_html = fetch_with_meta(url, timeout=VERIFY_TIMEOUT)
-    except Exception:
-        return None
+    except Exception: return None
 
-    if any(urlparse(final_url.lower()).path.endswith(ext) for ext in BLOCKED_EXTENSIONS):
-        return None
+    if any(urlparse(final_url.lower()).path.endswith(ext) for ext in BLOCKED_EXTENSIONS): return None
 
     parser = PageContentParser()
-    try:
-        parser.feed(raw_html)
-    except Exception:
-        return None
+    try: parser.feed(raw_html)
+    except Exception: return None
+    
     page_title, headings, body = parser.summary()
-
-    if len(body) < 250:
-        return None
+    if len(body) < 250: return None
 
     combined_lower = f"{page_title} {headings} {body[:3000]}".lower()
-    if any(phrase in combined_lower for phrase in SOFT_404_PHRASES):
-        return None
+    if any(phrase in combined_lower for phrase in SOFT_404_PHRASES): return None
 
     return final_url
 
-def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str]]:
+def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str, str]]:
     domain = normalise_domain(site_url)
     search_urls = discover_search_url(site_url, title)
     candidates = {}
     
-    # Only try the first 2 URLs to save time
     for search_url in search_urls[:2]:
         try:
             body = fetch(search_url, timeout=4)
             parser = LinkParser()
             parser.feed(body)
-            for href, label in parser.links:
+            for href, label, img_src in parser.links:
                 absolute = urljoin(search_url, href)
                 if normalise_domain(absolute) != domain or absolute.rstrip("/") == site_url.rstrip("/"):
                     continue
                 score = score_link(title, absolute, label)
                 if score > 0:
-                    candidates[absolute] = (score, label or title)
-            if candidates:
-                break
-        except Exception:
-            continue
-
-    # Fallback: DuckDuckGo search strictly on this domain
-    if not candidates:
-        ddg_url = f"https://html.duckduckgo.com/html/?q=site%3A{domain}+{quote_plus(title)}"
-        try:
-            body = fetch(ddg_url, timeout=5)
-            parser = LinkParser()
-            parser.feed(body)
-            for href, label in parser.links:
-                if "uddg=" in href:
-                    clean_href = unquote(href.split("uddg=")[1].split("&")[0])
-                    if normalise_domain(clean_href) == domain:
-                        score = score_link(title, clean_href, label)
-                        if score > 0:
-                            candidates[clean_href] = (score + 10, label or title)
-        except Exception:
-            pass
+                    # Fix relative image URLs
+                    if img_src and img_src.startswith("//"): img_src = "https:" + img_src
+                    elif img_src and img_src.startswith("/"): img_src = urljoin(site_url, img_src)
+                    
+                    candidates[absolute] = (score, label or title, img_src)
+            if candidates: break
+        except Exception: continue
 
     ranked = sorted(candidates.items(), key=lambda x: x[1][0], reverse=True)
     results = []
-    
-    for url, (score, label) in ranked[:2]: # Only take top 2 per site
+    for url, (score, label, img) in ranked[:2]:
         final_url = verify_page(url, title)
         if final_url:
-            results.append((domain, final_url, label))
-        if len(results) >= 2:
-            break
+            results.append((domain, final_url, label, img))
+        if len(results) >= 2: break
     return results
 
-def search_all_sites(title: str) -> list[tuple[str, str, str]]:
+def search_all_sites(title: str) -> list[tuple[str, str, str, str]]:
     sites = SITES.get("movie", []) + SITES.get("tv", [])
-    if not sites:
-        LOGGER.error("SITES is empty. Check sites.json.")
-        return []
+    if not sites: return []
         
     merged_results = []
-    with ThreadPoolExecutor(max_workers=15) as executor:
+    with ThreadPoolExecutor(max_workers=8) as executor: # Reduced workers to prevent IP bans
         future_to_site = {executor.submit(search_single_site, site, title): site for site in sites}
         for future in as_completed(future_to_site):
             try:
                 res = future.result()
                 merged_results.extend(res)
-            except Exception as exc:
-                LOGGER.error("Site search failed: %s", exc)
+            except Exception: pass
+            
+    # MASSIVE FALLBACK FIX: Do ONE single DuckDuckGo search instead of 20
+    if len(merged_results) < 3:
+        LOGGER.info("Direct scraping failed. Falling back to single DDG search.")
+        ddg_url = f"https://html.duckduckgo.com/html/?q={quote_plus(title)}+watch+online"
+        try:
+            body = fetch(ddg_url, timeout=6)
+            parser = LinkParser()
+            parser.feed(body)
+            seen_urls = set(r[1] for r in merged_results)
+            
+            for href, label, img_src in parser.links:
+                if "uddg=" in href:
+                    clean_href = unquote(href.split("uddg=")[1].split("&")[0])
+                    dom = normalise_domain(clean_href)
+                    # Only keep the result if the domain is in our sites.json
+                    if dom in ALL_SITE_DOMAINS and clean_href not in seen_urls:
+                        score = score_link(title, clean_href, label)
+                        if score > 0:
+                            seen_urls.add(clean_href)
+                            merged_results.append((dom, clean_href, label or title, img_src))
+        except Exception as e:
+            LOGGER.error("DDG fallback failed: %s", e)
+            
     return merged_results
 
 # ---------------------------------------------------------------------------
@@ -601,22 +506,16 @@ def search_all_sites(title: str) -> list[tuple[str, str, str]]:
 # ---------------------------------------------------------------------------
 
 def telegram(method: str, **params: object) -> object:
-    request = Request(
-        TELEGRAM_API.format(BOT_TOKEN, method),
-        data=json.dumps(params).encode(),
-        headers={"Content-Type": "application/json"},
-    )
+    request = Request(TELEGRAM_API.format(BOT_TOKEN, method), data=json.dumps(params).encode(), headers={"Content-Type": "application/json"})
     api_timeout = max(REQUEST_TIMEOUT + 20, int(params.get("timeout", 0)) + 20)
     with urlopen(request, timeout=api_timeout) as response:
         payload = json.loads(response.read().decode())
-    if not payload.get("ok"):
-        raise RuntimeError(payload.get("description", "Telegram API request failed"))
+    if not payload.get("ok"): raise RuntimeError(payload.get("description", "Telegram API request failed"))
     return payload.get("result")
 
 def send(chat_id: int, text: str, reply_markup: dict | None = None) -> dict:
     params: dict[str, object] = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
-    if reply_markup is not None:
-        params["reply_markup"] = reply_markup
+    if reply_markup is not None: params["reply_markup"] = reply_markup
     return telegram("sendMessage", **params)
 
 def home_markup() -> dict:
@@ -629,9 +528,7 @@ def home_markup() -> dict:
     }
 
 def ask_question_markup(options: list[tuple[str, str]]) -> dict:
-    keyboard = []
-    for label, callback in options[:10]: 
-        keyboard.append([{"text": label[:60], "callback_data": callback}])
+    keyboard = [[{"text": label[:60], "callback_data": callback}] for label, callback in options[:10]]
     keyboard.append([{"text": "🏠 Home", "callback_data": "home"}])
     return {"inline_keyboard": keyboard}
 
@@ -645,19 +542,15 @@ def result_page_markup(session: SearchSession, page: int) -> dict:
         keyboard.append([{"text": button_text[:60], "url": item["url"]}])
 
     nav = []
-    if page > 0:
-        nav.append({"text": "⬅️ Previous", "callback_data": f"results:{page - 1}"})
-    if page + 1 < page_count:
-        nav.append({"text": "Next ➡️", "callback_data": f"results:{page + 1}"})
-    if nav:
-        keyboard.append(nav)
+    if page > 0: nav.append({"text": "⬅️ Previous", "callback_data": f"results:{page - 1}"})
+    if page + 1 < page_count: nav.append({"text": "Next ➡️", "callback_data": f"results:{page + 1}"})
+    if nav: keyboard.append(nav)
         
     keyboard.append([{"text": "🏠 Home", "callback_data": "home"}])
     return {"inline_keyboard": keyboard}
 
 def result_page_text(session: SearchSession, page: int) -> str:
     page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
-    
     text = f'🎬 <b>{session.query.title()}</b>\n'
     text += f'━━━━━━━━━━━━━━━━━━━━\n'
     text += f'⏱️ <b>Processed in:</b> {session.search_time:.2f}s\n'
@@ -665,18 +558,24 @@ def result_page_text(session: SearchSession, page: int) -> str:
     text += f'📄 <b>Page:</b> {page + 1}/{page_count}\n'
     text += f'━━━━━━━━━━━━━━━━━━━━\n\n'
     text += f'<i>Tap a result below to open the direct stream page.</i>'
-    
     return text
 
 def send_result_page(chat_id: int, session: SearchSession, page: int) -> None:
     page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
     session.page = max(0, min(page, page_count - 1))
-    telegram("sendMessage", 
-             chat_id=chat_id, 
-             text=result_page_text(session, session.page), 
-             reply_markup=result_page_markup(session, session.page),
-             parse_mode="HTML",
-             disable_web_page_preview=True)
+    text = result_page_text(session, session.page)
+    markup = result_page_markup(session, session.page)
+
+    # Try to send with Poster if we found one
+    if session.cover_img and page == 0:
+        try:
+            telegram("sendPhoto", chat_id=chat_id, photo=session.cover_img, caption=text, parse_mode="HTML", reply_markup=markup)
+            return
+        except Exception as e:
+            LOGGER.warning("Failed to send photo: %s. Falling back to text.", e)
+
+    # Fallback to text
+    telegram("sendMessage", chat_id=chat_id, text=text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
 
 def escape(text: str) -> str:
     return html.escape(text, quote=False)
@@ -684,14 +583,12 @@ def escape(text: str) -> str:
 def delete_for_master(chat_id: int, command: str) -> None:
     scope = {"deletecache": "cache", "deletestorage": "storage", "deleteall": "all"}[command]
     if supabase_enabled():
-        try:
-            delete_remote(scope)
+        try: delete_remote(scope)
         except Exception as exc:
             LOGGER.error("Remote delete failed: %s", exc)
             send(chat_id, "Remote deletion failed.")
             return
-    try:
-        delete_local(scope)
+    try: delete_local(scope)
     except sqlite3.Error as exc:
         LOGGER.error("Local delete failed: %s", exc)
         send(chat_id, "Local deletion failed.")
@@ -711,14 +608,10 @@ def public_commands() -> list[dict[str, str]]:
 def handle_message(message: dict) -> None:
     chat_id = message.get("chat", {}).get("id")
     text = (message.get("text") or "").strip()
-    if not isinstance(chat_id, int) or not text:
-        return
+    if not isinstance(chat_id, int) or not text: return
 
-    # 1. Clean the text of invisible characters
     text = text.replace("\u200b", "").strip()
-    LOGGER.info("Received message from %s: %s", chat_id, text)
     
-    # 2. Safely extract command if it exists
     command = ""
     argument = ""
     if text.startswith("/"):
@@ -726,28 +619,23 @@ def handle_message(message: dict) -> None:
         command = parts[0].lstrip("/").split("@")[0].lower()
         argument = parts[1].strip() if len(parts) > 1 else ""
 
-    # 3. Handle pure commands
     if text.startswith("/"):
         if command in {"start", "help"}:
             send(chat_id, "🎥 Welcome to the Movie Bot!\n\nSend me a movie or TV show title to search across all configured sites.\nChoose a category below or just type a title.", home_markup())
             return
-
         if command == "about":
             send(chat_id, "⚡ Direct Link Scraper\n\nThis bot searches configured movie sites directly to find the exact movie page link you need, avoiding fake links and homepages.")
             return
-
         if command == "favorites":
             rows = list_favorites(chat_id)
             reply = "\n".join(f"{escape(title)}\n{url}" for title, url in rows) or "No favorites yet."
             send(chat_id, reply)
             return
-
         if command == "history":
             rows = list_history(chat_id)
             reply = "\n".join(f"{escape(category)}: {escape(title)}" for title, category in rows) or "No search history yet."
             send(chat_id, reply)
             return
-
         if command == "favorite":
             if "|" not in argument:
                 send(chat_id, "Usage: /favorite <title> | <url>")
@@ -759,11 +647,8 @@ def handle_message(message: dict) -> None:
             save_favorite(chat_id, title, url)
             send(chat_id, "Saved to favorites.")
             return
-
         if command in {"deletecache", "deletestorage", "deleteall"}:
-            if chat_id != MASTER_CHAT_ID:
-                send(chat_id, "This command is restricted.")
-                return
+            if chat_id != MASTER_CHAT_ID: return send(chat_id, "This command is restricted.")
             if not argument:
                 _pending_passwords[chat_id] = (command, time.time())
                 send(chat_id, "Send the password in your next message.")
@@ -773,19 +658,14 @@ def handle_message(message: dict) -> None:
                 return
             delete_for_master(chat_id, command)
             return
-
         if command == "masterstatus":
-            if chat_id != MASTER_CHAT_ID:
-                return
+            if chat_id != MASTER_CHAT_ID: return
             send(chat_id, "Bot is running.\nSearch: Direct Site Scraper\nBackend: " + ("Supabase" if supabase_enabled() else "local SQLite"))
             return
-
-        # If it's a command but not a recognized standalone command, check if it's /movie or /tv
         if command not in {"movie", "tv"}:
             send(chat_id, "Unknown command. Just type a movie title (without a /) to search!")
             return
 
-    # 4. Password Handler (if bot is waiting for master password)
     pending = _pending_passwords.get(chat_id)
     if pending:
         pending_command, created_at = pending
@@ -800,16 +680,13 @@ def handle_message(message: dict) -> None:
             send(chat_id, "Password required or invalid password.")
         return
 
-    # 5. Standard Movie Search
     if not SITES.get("movie") and not SITES.get("tv"):
         send(chat_id, "❌ No sites are configured. Please check `sites.json`.")
         return
 
-    # Default category to movie
     category = "movie"
     title = text
 
-    # Handle /movie and /tv prefixes
     if command in {"movie", "tv"}:
         category = command
         _search_modes[chat_id] = category
@@ -828,57 +705,50 @@ def handle_message(message: dict) -> None:
     else:
         year = ""
 
-    # Clean, simple search message
     try:
         msg_data = send(chat_id, f"🔍 Searching for \"{title}\"...")
         msg_id = msg_data.get("message_id")
-    except Exception:
-        msg_id = None
+    except Exception: msg_id = None
 
     start_time = time.time()
 
     try:
         results = search_all_sites(title)
         save_history(chat_id, title, category)
-
         search_time = time.time() - start_time
 
-        # Delete the "Searching..." message
         if msg_id:
-            try:
-                telegram("deleteMessage", chat_id=chat_id, message_id=msg_id)
-            except Exception:
-                pass
+            try: telegram("deleteMessage", chat_id=chat_id, message_id=msg_id)
+            except Exception: pass
 
         if not results:
             send(chat_id, "❌ No matching titles found on any of the configured sites.")
             return
 
         parsed_results = []
-        for s, u, l in results:
+        best_img = ""
+        for s, u, l, img in results:
             clean_label = clean_movie_label(l, title)
             label_years = extract_years(clean_label)
             found_year = list(label_years)[0] if label_years else ""
             
-            parsed_results.append({
-                "site": s, "url": u, "title": clean_label,
-                "year": found_year
-            })
+            parsed_results.append({"site": s, "url": u, "title": clean_label, "year": found_year})
+            
+            # Grab the first valid poster we find
+            if img and not best_img:
+                best_img = img
 
         unique_years = set(r["year"] for r in parsed_results if r["year"])
         
         if not year and len(unique_years) > 1:
             questions = [(f"📅 Year: {y}", f"filter_year:{y}") for y in sorted(unique_years)]
-            
             session = SearchSession(query=title, media_type=category, results=parsed_results, page=-1, search_time=search_time)
             _search_sessions[chat_id] = session
-            
             msg_text = f'⚠️ Multiple years found for: "{title}"\n\nPlease select the correct year to narrow the search:'
-                
             telegram("sendMessage", chat_id=chat_id, text=msg_text, reply_markup=ask_question_markup(questions))
             return
 
-        session = SearchSession(query=title, media_type=category, results=parsed_results, search_time=search_time)
+        session = SearchSession(query=title, media_type=category, results=parsed_results, search_time=search_time, cover_img=best_img)
         _search_sessions[chat_id] = session
         send_result_page(chat_id, session, 0)
 
@@ -892,56 +762,40 @@ def handle_callback_query(callback_query: dict) -> None:
     message = callback_query.get("message", {})
     chat_id = message.get("chat", {}).get("id")
 
-    if not isinstance(chat_id, int):
-        return
-
+    if not isinstance(chat_id, int): return
     if callback_id:
-        try:
-            telegram("answerCallbackQuery", callback_query_id=callback_id)
-        except Exception:
-            pass
+        try: telegram("answerCallbackQuery", callback_query_id=callback_id)
+        except Exception: pass
 
     if data == "home":
         send(chat_id, "What would you like to discover?", home_markup())
         return
-
     if data == "about":
         send(chat_id, "⚡ Direct Link Scraper\n\nThis bot searches configured movie sites directly to find the exact movie page link you need.", parse_mode="HTML")
         return
-
     if data == "favorites":
         rows = list_favorites(chat_id)
         reply = "\n".join(f"{escape(title)}\n{url}" for title, url in rows) or "No favorites yet."
         send(chat_id, reply, home_markup())
         return
-
     if data.startswith("mode:"):
         media_type = data.split(":", 1)[1]
         _search_modes[chat_id] = media_type
         send(chat_id, f"Send a {media_type} title to search.")
         return
-
     if data.startswith("filter_year:"):
-        try:
-            year = data.split(":", 1)[1]
-        except ValueError:
-            return
+        try: year = data.split(":", 1)[1]
+        except ValueError: return
         session = _search_sessions.get(chat_id)
-        if not session:
-            return
-            
+        if not session: return
         filtered = [r for r in session.results if r["year"] == year]
-        
-        new_session = SearchSession(query=f"{session.query} ({year})", media_type=session.media_type, results=filtered, search_time=session.search_time)
+        new_session = SearchSession(query=f"{session.query} ({year})", media_type=session.media_type, results=filtered, search_time=session.search_time, cover_img=session.cover_img)
         _search_sessions[chat_id] = new_session
         send_result_page(chat_id, new_session, 0)
         return
-
     if data.startswith("results:"):
-        try:
-            page = int(data.split(":", 1)[1])
-        except ValueError:
-            return
+        try: page = int(data.split(":", 1)[1])
+        except ValueError: return
         session = _search_sessions.get(chat_id)
         if not session or session.page == -1:
             send(chat_id, "Search results expired. Start a new search.")
@@ -953,32 +807,21 @@ def handle_callback_query(callback_query: dict) -> None:
         
         try:
             if isinstance(message_id, int):
-                telegram(
-                    "editMessageText", chat_id=chat_id, message_id=message_id,
-                    text=result_page_text(session, session.page),
-                    parse_mode="HTML",
-                    disable_web_page_preview=True,
-                    reply_markup=result_page_markup(session, session.page)
-                )
-                return
-        except Exception as exc:
-            LOGGER.warning("Could not edit result page: %s", exc)
+                # Telegram API limitation: Cannot edit a photo message into a text message. 
+                # We must delete and resend if paginating.
+                telegram("deleteMessage", chat_id=chat_id, message_id=message_id)
+        except Exception: pass
+        
         send_result_page(chat_id, session, session.page)
 
 def main() -> None:
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s | %(levelname)s | %(message)s")
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN is missing")
-    
-    if not supabase_enabled():
-        db().close()
+    if not BOT_TOKEN: raise RuntimeError("BOT_TOKEN is missing")
+    if not supabase_enabled(): db().close()
 
     LOGGER.info("Bot is starting...")
-
-    try:
-        telegram("setMyCommands", scope={"type": "default"}, commands=public_commands())
-    except Exception as exc:
-        LOGGER.warning("Could not publish Telegram commands: %s", exc)
+    try: telegram("setMyCommands", scope={"type": "default"}, commands=public_commands())
+    except Exception as exc: LOGGER.warning("Could not publish Telegram commands: %s", exc)
 
     offset = 0
     LOGGER.info("Listening for updates...")
@@ -992,17 +835,14 @@ def main() -> None:
                         handle_callback_query(update["callback_query"])
                     else:
                         handle_message(update.get("message", {}))
-                except Exception:
-                    LOGGER.exception("Failed to handle update %s", update_id)
-                finally:
-                    offset = update_id + 1
+                except Exception: LOGGER.exception("Failed to handle update %s", update_id)
+                finally: offset = update_id + 1
         except Exception as exc:
             LOGGER.warning("Polling failed: %s", exc)
             time.sleep(5)
 
 if __name__ == "__main__":
-    try:
-        main()
+    try: main()
     except Exception:
         LOGGER.exception("Fatal bot error")
         raise
