@@ -398,7 +398,10 @@ def discover_search_url(base_url: str, title: str) -> list[str]:
 
 def score_link(title: str, url: str, label: str) -> int:
     q_tokens = tokenize(canonical_title(title))
-    core_tokens = [t for t in q_tokens if t not in STOPWORDS] or q_tokens
+    # Filter out short stop words, but keep the main title words
+    core_tokens = [t for t in q_tokens if t not in STOPWORDS and len(t) > 2]
+    if not core_tokens:
+        core_tokens = [t for t in q_tokens if t not in STOPWORDS] or q_tokens
     if not core_tokens: return 0
 
     parsed = urlparse(url)
@@ -408,16 +411,25 @@ def score_link(title: str, url: str, label: str) -> int:
     if any(url_path.endswith(ext) for ext in BLOCKED_EXTENSIONS): return 0
 
     slug_toks = tokenize(url_path.split("/")[-1])
-    slug_match = all(t in slug_toks for t in core_tokens)
-    
     label_toks = tokenize(label.lower())
-    label_match = all(t in label_toks for t in core_tokens)
+    
+    # NEW LOGIC: Check if the PRIMARY words are present.
+    # We only require the first 1 or 2 words to match, not the full subtitle.
+    # E.g., "Spider-Man: Brand New Day" -> requires "spider" and "man" to match.
+    primary_tokens = core_tokens[:2] if len(core_tokens) >= 2 else core_tokens
+    
+    slug_match = all(t in slug_toks for t in primary_tokens)
+    label_match = all(t in label_toks for t in primary_tokens)
 
     if not slug_match and not label_match: return 0
 
     score = 0
     if slug_match: score += 100
     if label_match: score += 40
+    
+    # Bonus points if the full title matches exactly
+    if all(t in slug_toks for t in core_tokens): score += 50
+    if all(t in label_toks for t in core_tokens): score += 30
 
     if any(x in url_path for x in ["/category/", "/genre/", "/tag/", "/page/"]): score -= 100
     return score
