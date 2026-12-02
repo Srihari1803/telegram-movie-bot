@@ -1,34 +1,788 @@
+    """Telegram movie-search bot."""
+
+from __future__ import annotations
+
+import html
+import hmac
+import json
+import logging
+import os
+import re
+import sqlite3
+import threading
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote_plus, unquote, urlencode, urljoin, urlparse
+from urllib.request import Request, urlopen
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_FILE = BASE_DIR / "bot.db"
+SITES_FILE = BASE_DIR / "sites.json"
+
+LOGGER = logging.getLogger("telegram-movie-bot")
+TELEGRAM_API = "https://api.telegram.org/bot{}/{}"
+
+REQUEST_TIMEOUT = 12
+SEARCH_REQUEST_TIMEOUT = 10
+VERIFY_TIMEOUT = 8
+CACHE_TTL = 3600
+PASSWORD_PROMPT_TTL = 120
+MASTER_CHAT_ID = 5589716681
+RESULTS_PER_PAGE = 5
+
+STOPWORDS = {
+    "a", "an", "the", "of", "and", "in", "on", "at", "to", "for", "with", "by",
+}
+NOISE_TOKENS = {
+    "watch", "online", "free", "full", "movie", "movies", "film", "films",
+    "series", "season", "episode", "hd", "fhd", "uhd", "4k", "1080p", "720p",
+    "480p", "cam", "hdrip", "webrip", "bluray", "dvdrip", "download",
+    "streaming", "stream", "sub", "dub", "dubbed", "subbed", "hindi",
+    "english", "tamil", "telugu", "dual", "audio", "episode", "series",
+}
+BLOCKED_URL_MARKERS = (
+    "/search", "?s=", "?q=", "search?", "/search?",
+    "/category/", "/categories/", "/genre/", "/genres/",
+    "/tag/", "/tags/", "/actor/", "/actors/", "/cast/",
+    "/director/", "/directors/", "/year/", "/country/",
+    "/page/", "/login", "/register", "/signup", "/account",
+    "/dmca", "/contact", "/privacy", "/terms", "/faq", "/about",
+    "/404", "/not-found", "/error", "/feed/", "/rss/",
+)
+BLOCKED_EXTENSIONS = (
+    ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico",
+    ".css", ".js", ".json", ".xml", ".woff", ".woff2", ".ttf", ".pdf"
+)
+SOFT_404_PHRASES = (
+    "page not found", "404 not found", "error 404",
+    "nothing found", "no results found", "no matching results",
+    "page doesn't exist", "page does not exist", "cannot be found",
+    "could not be found", "has been removed", "no longer available",
+    "file not found", "oops! that page",
+)
+
+def load_env() -> None:
+    env_file = BASE_DIR / ".env"
+    if not env_file.is_file():
+        return
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+load_env()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
+MASTER_DELETE_PASSWORD = os.getenv("MASTER_DELETE_PASSWORD", "")
+
+_pending_passwords: dict[int, tuple[str, float]] = {}
+
+@dataclass
+class SearchSession:
+    query: str
+    media_type: str
+    results: list[dict]
+    page: int = 0
+
+_search_sessions: dict[int, SearchSession] = {}
+_search_modes: dict[int, str] = {}
+
+def supabase_enabled() -> bool:
+    return bool(SUPABASE_URL and SUPABASE_KEY)
+
+def db() -> sqlite3.Connection:
+    connection = sqlite3.connect(DB_FILE, timeout=10)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=NORMAL")
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS history "
+        "(chat_id INTEGER, title TEXT, category TEXT, created_at INTEGER)"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS favorites "
+        "(chat_id INTEGER, title TEXT, url TEXT, created_at INTEGER, "
+        "PRIMARY KEY(chat_id, title, url))"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS cache "
+        "(query TEXT PRIMARY KEY, response TEXT, created_at INTEGER)"
+    )
+    connection.commit()
+    return connection
+
+def valid_site(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    parsed = urlparse(value)
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+def load_sites() -> dict[str, list[str]]:
+    try:
+        data = json.loads(SITES_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        LOGGER.error("Could not load sites.json: %s", exc)
+        return {}
+    return {
+        key: [url for url in urls if valid_site(url)]
+        for key, urls in data.items()
+        if isinstance(urls, list)
+    }
+
+SITES = load_sites()
+
+def supabase_request(table: str, method: str = "GET", query: dict | None = None, payload: object = None) -> list[dict]:
+    if not supabase_enabled():
+        raise RuntimeError("Supabase is not configured")
+    url = f"{SUPABASE_URL}/rest/v1/{table}"
+    if query:
+        url += "?" + urlencode(query)
+    request = Request(
+        url,
+        data=None if payload is None else json.dumps(payload).encode(),
+        method=method,
+        headers={
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Prefer": "return=representation,resolution=merge-duplicates",
+        },
+    )
+    with urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+        result = json.loads(response.read().decode() or "[]")
+    return result if isinstance(result, list) else []
+
+def remote_cache_get(key: str) -> object | None:
+    rows = supabase_request("bot_cache", query={"query": f"eq.{key}", "select": "response,created_at", "limit": "1"})
+    if not rows or int(time.time()) - int(rows[0]["created_at"]) >= CACHE_TTL:
+        return None
+    return rows[0]["response"]
+
+def remote_cache_put(key: str, results: object) -> None:
+    if results is not None:
+        supabase_request(
+            "bot_cache", method="POST",
+            payload={"query": key, "response": results, "created_at": int(time.time())}
+        )
+
+def cached_payload(key: str) -> object | None:
+    if supabase_enabled():
+        try:
+            cached = remote_cache_get(key)
+            if cached is not None:
+                return cached
+        except Exception as exc:
+            LOGGER.warning("Supabase cache read failed: %s", exc)
+
+    connection = db()
+    row = connection.execute("SELECT response,created_at FROM cache WHERE query=?", (key,)).fetchone()
+    connection.close()
+
+    if not row or int(time.time()) - int(row[1]) >= CACHE_TTL:
+        return None
+    try:
+        return json.loads(row[0])
+    except json.JSONDecodeError:
+        return None
+
+def store_cached_payload(key: str, payload: object) -> None:
+    if supabase_enabled():
+        try:
+            remote_cache_put(key, payload)
+        except Exception as exc:
+            LOGGER.warning("Supabase cache write failed: %s", exc)
+
+    connection = db()
+    connection.execute(
+        "INSERT OR REPLACE INTO cache (query,response,created_at) VALUES(?,?,?)",
+        (key, json.dumps(payload), int(time.time())),
+    )
+    connection.commit()
+    connection.close()
+
+def save_history(chat_id: int, title: str, category: str) -> None:
+    if supabase_enabled():
+        try:
+            supabase_request(
+                "bot_history", method="POST",
+                payload={"chat_id": chat_id, "title": title, "category": category, "created_at": int(time.time())}
+            )
+            return
+        except Exception as exc:
+            LOGGER.warning("Remote history save failed: %s", exc)
+    connection = db()
+    connection.execute(
+        "INSERT INTO history(chat_id,title,category,created_at) VALUES(?,?,?,?)",
+        (chat_id, title, category, int(time.time())),
+    )
+    connection.commit()
+    connection.close()
+
+def save_favorite(chat_id: int, title: str, url: str) -> None:
+    if supabase_enabled():
+        try:
+            supabase_request(
+                "bot_favorites", method="POST",
+                payload={"chat_id": chat_id, "title": title, "url": url, "created_at": int(time.time())}
+            )
+            return
+        except Exception as exc:
+            LOGGER.warning("Remote favorite save failed: %s", exc)
+    connection = db()
+    connection.execute(
+        "INSERT OR IGNORE INTO favorites (chat_id,title,url,created_at) VALUES(?,?,?,?)",
+        (chat_id, title, url, int(time.time())),
+    )
+    connection.commit()
+    connection.close()
+
+def list_favorites(chat_id: int) -> list[tuple[str, str]]:
+    if supabase_enabled():
+        try:
+            rows = supabase_request("bot_favorites", query={"chat_id": f"eq.{chat_id}", "select": "title,url", "order": "created_at.desc", "limit": "20"})
+            return [(r["title"], r["url"]) for r in rows]
+        except Exception as exc:
+            LOGGER.warning("Remote favorites failed: %s", exc)
+    connection = db()
+    rows = connection.execute("SELECT title,url FROM favorites WHERE chat_id=? ORDER BY created_at DESC LIMIT 20", (chat_id,)).fetchall()
+    connection.close()
+    return rows
+
+def list_history(chat_id: int) -> list[tuple[str, str]]:
+    if supabase_enabled():
+        try:
+            rows = supabase_request("bot_history", query={"chat_id": f"eq.{chat_id}", "select": "title,category", "order": "created_at.desc", "limit": "20"})
+            return [(r["title"], r["category"]) for r in rows]
+        except Exception as exc:
+            LOGGER.warning("Remote history failed: %s", exc)
+    connection = db()
+    rows = connection.execute("SELECT title,category FROM history WHERE chat_id=? ORDER BY created_at DESC LIMIT 20", (chat_id,)).fetchall()
+    connection.close()
+    return rows
+
+def delete_local(scope: str) -> None:
+    connection = db()
+    tables = {"cache": ("cache",), "storage": ("history", "favorites"), "all": ("cache", "history", "favorites")}
+    for table in tables[scope]:
+        connection.execute(f"DELETE FROM {table}")
+    connection.commit()
+    connection.close()
+
+def delete_remote(scope: str) -> None:
+    if not supabase_enabled():
+        return
+    if scope in {"storage", "all"}:
+        supabase_request("bot_history", method="DELETE", query={"id": "not.is.null"})
+        supabase_request("bot_favorites", method="DELETE", query={"id": "not.is.null"})
+    if scope in {"cache", "all"}:
+        supabase_request("bot_cache", method="DELETE", query={"query": "not.is.null"})
+
+# ---------------------------------------------------------------------------
+# Scraper Logic
+# ---------------------------------------------------------------------------
+
+class LinkParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.links: list[tuple[str, str]] = []
+        self.current_href = ""
+        self.current_text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "a":
+            self.current_href = dict(attrs).get("href", "")
+            self.current_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self.current_href:
+            self.current_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "a" and self.current_href:
+            text = " ".join("".join(self.current_text).split())
+            self.links.append((self.current_href, text))
+            self.current_href = ""
+            self.current_text = []
+
+class FormParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.search_url_template = None
+        self.in_form = False
+        self.form_action = ""
+        self.has_query_input = False
+        self.input_name = "q"
+
+    def handle_starttag(self, tag, attrs):
+        attr_dict = dict(attrs)
+        if tag == "form":
+            self.in_form = True
+            self.form_action = attr_dict.get("action", "")
+        elif tag == "input" and self.in_form:
+            input_type = attr_dict.get("type", "text").lower()
+            name = attr_dict.get("name", "").lower()
+            if input_type in {"text", "search"} or "q" in name or "search" in name or "s" == name:
+                self.has_query_input = True
+                self.input_name = attr_dict.get("name", "q")
+
+    def handle_endtag(self, tag):
+        if tag == "form" and self.in_form:
+            if self.has_query_input:
+                self.search_url_template = (self.form_action, self.input_name)
+            self.in_form = False
+            self.has_query_input = False
+
+class PageContentParser(HTMLParser):
+    IGNORED_TAGS = {"script", "style", "noscript", "svg", "header", "nav", "footer"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.skip_depth = 0
+        self.in_title = False
+        self.in_heading = False
+        self.title_parts: list[str] = []
+        self.heading_parts: list[str] = []
+        self.body_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, _attrs) -> None:
+        t = tag.lower()
+        if t in self.IGNORED_TAGS:
+            self.skip_depth += 1
+        elif t == "title":
+            self.in_title = True
+        elif t in {"h1", "h2", "h3"} and self.skip_depth == 0:
+            self.in_heading = True
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self.IGNORED_TAGS and self.skip_depth > 0:
+            self.skip_depth -= 1
+        elif t == "title":
+            self.in_title = False
+        elif t in {"h1", "h2", "h3"}:
+            self.in_heading = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_title:
+            self.title_parts.append(data)
+        if self.skip_depth > 0:
+            return
+        if self.in_heading:
+            self.heading_parts.append(data)
+        self.body_parts.append(data)
+
+    def summary(self) -> tuple[str, str, str]:
+        return (
+            " ".join("".join(self.title_parts).split()),
+            " ".join("".join(self.heading_parts).split()),
+            " ".join("".join(self.body_parts).split())
+        )
+
+def fetch_with_meta(url: str, timeout: int = SEARCH_REQUEST_TIMEOUT) -> tuple[str, str]:
+    req = Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.5",
+            "Connection": "keep-alive",
+            "Upgrade-Insecure-Requests": "1"
+        },
+    )
+    with urlopen(req, timeout=timeout) as response:
+        return response.geturl(), response.read(1_000_000).decode("utf-8", errors="replace")
+
+def fetch(url: str, timeout: int = SEARCH_REQUEST_TIMEOUT) -> str:
+    return fetch_with_meta(url, timeout=timeout)[1]
+
+def normalise_domain(value: str) -> str:
+    domain = urlparse(value).netloc.lower().split(":")[0].rstrip(".")
+    return domain[4:] if domain.startswith("www.") else domain
+
+def canonical_title(title: str) -> str:
+    return " ".join(title.lower().replace("-", " ").replace("_", " ").split()).strip()
+
+def tokenize(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower().replace("'", "").replace("\u2019", ""))
+
+COMMON_SEARCH_PATHS = ["/?s={q}", "/search?q={q}", "/search/{q}", "/?search={q}", "/search?keyword={q}", "/index.php?search={q}", "/search/{q}/1.html"]
+
+def discover_search_url(base_url: str, title: str) -> list[str]:
+    query = quote_plus(canonical_title(title))
+    urls = [urljoin(base_url, path.replace("{q}", query)) for path in COMMON_SEARCH_PATHS]
+    try:
+        body = fetch(base_url, timeout=5)
+        parser = FormParser()
+        parser.feed(body)
+        if parser.search_url_template:
+            action, input_name = parser.search_url_template
+            action_url = urljoin(base_url, action) if action else base_url
+            sep = "&" if "?" in action_url else "?"
+            urls.insert(0, f"{action_url}{sep}{input_name}={query}")
+    except Exception:
+        pass
+    return urls
+
+def score_link(title: str, url: str, label: str) -> int:
+    q_tokens = tokenize(canonical_title(title))
+    core_tokens = [t for t in q_tokens if t not in STOPWORDS] or q_tokens
+    if not core_tokens:
+        return 0
+
+    parsed = urlparse(url)
+    url_path = unquote(parsed.path).lower()
+    label_lower = label.lower()
+
+    if any(marker in url.lower() for marker in BLOCKED_URL_MARKERS):
+        return 0
+    if any(url_path.endswith(ext) for ext in BLOCKED_EXTENSIONS):
+        return 0
+
+    slug_toks = tokenize(url_path.split("/")[-1])
+    label_toks = tokenize(label_lower)
+
+    slug_match = all(t in slug_toks for t in core_tokens)
+    label_match = all(t in label_toks for t in core_tokens)
+
+    if not (slug_match or label_match):
+        return 0
+
+    score = 0
+    if slug_match: score += 50
+    if label_match: score += 30
+    
+    q_years = {t for t in q_tokens if re.fullmatch(r"(?:19|20)\d{2}", t)}
+    if q_years:
+        cand_years = {t for t in (slug_toks + label_toks) if re.fullmatch(r"(?:19|20)\d{2}", t)}
+        if cand_years and not (q_years & cand_years):
+            return 0
+
+    if any(x in url_path for x in ["/category/", "/genre/", "/tag/", "/page/"]):
+        score -= 40
+
+    slug_string = "-".join(core_tokens)
+    if slug_string in url_path or slug_string in label_lower:
+        score += 50
+    return score
+
+def verify_page(url: str, title: str) -> str | None:
+    try:
+        final_url, raw_html = fetch_with_meta(url, timeout=VERIFY_TIMEOUT)
+    except Exception:
+        return None
+
+    if any(urlparse(final_url.lower()).path.endswith(ext) for ext in BLOCKED_EXTENSIONS):
+        return None
+
+    parser = PageContentParser()
+    try:
+        parser.feed(raw_html)
+    except Exception:
+        return None
+    page_title, headings, body = parser.summary()
+
+    if len(body) < 250:
+        return None
+
+    combined_lower = f"{page_title} {headings} {body[:3000]}".lower()
+    if any(phrase in combined_lower for phrase in SOFT_404_PHRASES):
+        return None
+
+    core_tokens = [t for t in tokenize(canonical_title(title)) if t not in STOPWORDS] or tokenize(title)
+    content_tokens = set(tokenize(f"{page_title} {headings} {body[:6000]}"))
+    if core_tokens and not all(t in content_tokens for t in core_tokens):
+        return None
+
+    return final_url
+
+def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str]]:
+    domain = normalise_domain(site_url)
+    search_urls = discover_search_url(site_url, title)
+    candidates = {}
+    
+    # 1. Try standard internal site search
+    for search_url in search_urls:
+        try:
+            body = fetch(search_url, timeout=SEARCH_REQUEST_TIMEOUT)
+            parser = LinkParser()
+            parser.feed(body)
+            for href, label in parser.links:
+                absolute = urljoin(search_url, href)
+                if normalise_domain(absolute) != domain or absolute.rstrip("/") == site_url.rstrip("/"):
+                    continue
+                score = score_link(title, absolute, label)
+                if score > 0:
+                    candidates[absolute] = (score, label or title)
+            if candidates:
+                break
+        except Exception:
+            continue
+
+    # 2. Fallback: Search DuckDuckGo restricted to this domain
+    # (Helps hugely if the site is JS-rendered or blocks internal search bots)
+    if not candidates:
+        ddg_url = f"https://html.duckduckgo.com/html/?q=site%3A{domain}+{quote_plus(title)}"
+        try:
+            body = fetch(ddg_url, timeout=SEARCH_REQUEST_TIMEOUT)
+            parser = LinkParser()
+            parser.feed(body)
+            for href, label in parser.links:
+                # DDG redirects links through their own domain
+                if "uddg=" in href:
+                    clean_href = unquote(href.split("uddg=")[1].split("&")[0])
+                    if normalise_domain(clean_href) == domain:
+                        score = score_link(title, clean_href, label)
+                        if score > 0:
+                            candidates[clean_href] = (score + 10, label or title)
+        except Exception:
+            pass
+
+    ranked = sorted(candidates.items(), key=lambda x: x[1][0], reverse=True)
+    results = []
+    
+    for url, (score, label) in ranked[:3]:
+        final_url = verify_page(url, title)
+        if final_url:
+            results.append((domain, final_url, label[:60]))
+        if len(results) >= 2:
+            break
+    return results
+
+def search_all_sites(title: str) -> list[tuple[str, str, str]]:
+    sites = SITES.get("movie", []) + SITES.get("tv", [])
+    if not sites:
+        return []
+        
+    merged_results = []
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        future_to_site = {executor.submit(search_single_site, site, title): site for site in sites}
+        for future in as_completed(future_to_site):
+            try:
+                res = future.result()
+                merged_results.extend(res)
+            except Exception as exc:
+                LOGGER.error("Site search failed: %s", exc)
+    return merged_results
+
+# ---------------------------------------------------------------------------
+# Telegram Handlers
+# ---------------------------------------------------------------------------
+
+def telegram(method: str, **params: object) -> object:
+    request = Request(
+        TELEGRAM_API.format(BOT_TOKEN, method),
+        data=json.dumps(params).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    api_timeout = max(REQUEST_TIMEOUT + 20, int(params.get("timeout", 0)) + 20)
+    with urlopen(request, timeout=api_timeout) as response:
+        payload = json.loads(response.read().decode())
+    if not payload.get("ok"):
+        raise RuntimeError(payload.get("description", "Telegram API request failed"))
+    return payload.get("result")
+
+def send(chat_id: int, text: str, reply_markup: dict | None = None) -> None:
+    params: dict[str, object] = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if reply_markup is not None:
+        params["reply_markup"] = reply_markup
+    telegram("sendMessage", **params)
+
+def home_markup() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "Movies", "callback_data": "mode:movie"}, {"text": "TV Shows", "callback_data": "mode:tv"}],
+            [{"text": "Favorites", "callback_data": "favorites"}],
+            [{"text": "About", "callback_data": "about"}],
+        ]
+    }
+
+def result_page_markup(session: SearchSession, page: int) -> dict:
+    page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
+    start = page * RESULTS_PER_PAGE
+    keyboard: list[list[dict]] = []
+    
+    for item in session.results[start:start + RESULTS_PER_PAGE]:
+        keyboard.append([{"text": f"[{item['site']}] {item['title']}"[:60], "url": item["url"]}])
+
+    nav = []
+    if page > 0:
+        nav.append({"text": "Previous", "callback_data": f"results:{page - 1}"})
+    if page + 1 < page_count:
+        nav.append({"text": "Next", "callback_data": f"results:{page + 1}"})
+    if nav:
+        keyboard.append(nav)
+        
+    keyboard.append([{"text": "Home", "callback_data": "home"}])
+    return {"inline_keyboard": keyboard}
+
+def result_page_text(session: SearchSession, page: int) -> str:
+    page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
+    start = page * RESULTS_PER_PAGE
+    lines = [f"- {r['site']}: {r['title']}" for r in session.results[start:start + RESULTS_PER_PAGE]]
+    return f'Direct links for "{session.query}"\n\n' + "\n".join(lines) + f"\n\nPage {page + 1}/{page_count}\nTap a button below to open the movie."
+
+def send_result_page(chat_id: int, session: SearchSession, page: int) -> None:
+    page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
+    session.page = max(0, min(page, page_count - 1))
+    send(chat_id, result_page_text(session, session.page), result_page_markup(session, session.page))
+
+def escape(text: str) -> str:
+    return html.escape(text, quote=False)
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"ok\n")
+    def log_message(self, *_args: object) -> None:
+        return
+
+def start_health_server() -> None:
+    try:
+        port = int(os.getenv("PORT", "8080"))
+        server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+        LOGGER.info("Health server listening on port %d", port)
+        server.serve_forever()
+    except (OSError, ValueError) as exc:
+        LOGGER.error("Health server failed: %s", exc)
+
+def delete_for_master(chat_id: int, command: str) -> None:
+    scope = {"deletecache": "cache", "deletestorage": "storage", "deleteall": "all"}[command]
+    if supabase_enabled():
+        try:
+            delete_remote(scope)
+        except Exception as exc:
+            LOGGER.error("Remote delete failed: %s", exc)
+            send(chat_id, "Remote deletion failed.")
+            return
+    try:
+        delete_local(scope)
+    except sqlite3.Error as exc:
+        LOGGER.error("Local delete failed: %s", exc)
+        send(chat_id, "Local deletion failed.")
+        return
+    send(chat_id, "Deletion completed.")
+
+def public_commands() -> list[dict[str, str]]:
+    return [
+        {"command": "start", "description": "Open the discovery menu"},
+        {"command": "movie", "description": "Search for a movie"},
+        {"command": "tv", "description": "Search for a TV show"},
+        {"command": "about", "description": "About the bot"},
+        {"command": "favorites", "description": "Show favorites"},
+        {"command": "history", "description": "Show search history"},
+    ]
+
+def handle_message(message: dict) -> None:
+    chat_id = message.get("chat", {}).get("id")
+    text = (message.get("text") or "").strip()
+    if not isinstance(chat_id, int) or not text:
+        return
+
+    LOGGER.info("Received message from %s", chat_id)
+    command, _, argument = text.partition(" ")
+    command = command.lstrip("/").split("@", 1)[0].lower()
+
+    pending = _pending_passwords.get(chat_id)
+    if pending:
+        pending_command, created_at = pending
+        if time.time() - created_at >= PASSWORD_PROMPT_TTL:
+            _pending_passwords.pop(chat_id, None)
+            send(chat_id, "Password prompt expired.")
+            return
+        _pending_passwords.pop(chat_id, None)
+        if MASTER_DELETE_PASSWORD and hmac.compare_digest(text, MASTER_DELETE_PASSWORD):
+            delete_for_master(chat_id, pending_command)
+        else:
+            send(chat_id, "Password required or invalid password.")
+        return
+
+    if command in {"start", "help"}:
+        send(chat_id, "Send me a movie or TV show title to search across all configured sites.\nChoose a category below or just type a title.", home_markup())
+        return
+
+    if command == "about":
+        send(chat_id, "This bot scrapes configured movie sites directly to find the exact movie page link you need.")
+        return
+
+    if command == "favorites":
+        rows = list_favorites(chat_id)
+        reply = "\n".join(f"{escape(title)}\n{url}" for title, url in rows) or "No favorites yet."
+        send(chat_id, reply)
+        return
+
+    if command == "history":
+        rows = list_history(chat_id)
+        reply = "\n".join(f"{escape(category)}: {escape(title)}" for title, category in rows) or "No search history yet."
+        send(chat_id, reply)
+        return
+
+    if command in {"deletecache", "deletestorage", "deleteall"}:
+        if chat_id != MASTER_CHAT_ID:
+            send(chat_id, "This command is restricted.")
+            return
+        if not argument.strip():
+            _pending_passwords[chat_id] = (command, time.time())
+            send(chat_id, "Send the password in your next message.")
+            return
+        if not MASTER_DELETE_PASSWORD or not hmac.compare_digest(argument.strip(), MASTER_DELETE_PASSWORD):
+            send(chat_id, "Password required or invalid password.")
+            return
+        delete_for_master(chat_id, command)
+        return
+
+    category = "tv" if command == "tv" else "movie"
+    if command in {"movie", "tv"}:
+        _search_modes[chat_id] = category
+
+    title = argument.strip() if command in {"movie", "tv"} else text
+
     if not title:
-        send(chat_id, "Send a movie title to search.", home_markup())
+        _search_modes[chat_id] = category
+        send(chat_id, f"Send a {category} title to search.", home_markup())
         return
 
-    if not SITES:
-        send(chat_id, "No sites are configured. Add entries to sites.json.")
-        return
-
-    send(chat_id, f'Searching configured sites for "{title}"...')
+    send(chat_id, f'Searching all sites for "{title}"...')
 
     try:
         results = search_all_sites(title)
-        save_history(chat_id, title, "search")
+        save_history(chat_id, title, category)
+
+        if results:
+            session_results = [{"site": s, "url": u, "title": l} for s, u, l in results]
+            session = SearchSession(query=title, media_type=category, results=session_results)
+            _search_sessions[chat_id] = session
+            send_result_page(chat_id, session, 0)
+        else:
+            send(chat_id, "No matching titles found on any of the configured sites.")
     except Exception as exc:
-        LOGGER.exception("Search crashed")
-        send(chat_id, "Search failed. Please try again.")
+        LOGGER.warning("Search failed: %s", exc)
+        send(chat_id, "An error occurred during search.")
+
+def handle_callback_query(callback_query: dict) -> None:
+    callback_id = callback_query.get("id")
+    data = callback_query.get("data") or ""
+    message = callback_query.get("message", {})
+    chat_id = message.get("chat", {}).get("id")
+
+    if not isinstance(chat_id, int):
         return
 
-    if not results:
-        send(chat_id, "No matching pages found on the configured sites.")
-        return
+    if callback_id:
+        try:
+            telegram("answerCallbackQuery", callback_query_id=callback_id)
+        except Exception:
+            pass
 
-    # Store as a session so the callback handlers keep working
-    session = SearchSession(
-        query=title,
-        media_type="movie",
-        results=[
-            {"site": s, "url": u, "label": l, "title": l}
-            for s, u, l in results
-        ],
-        region=get_chat_region(chat_id),
-    )
-    _search_sessions[chat_id] = session
-    send_result_page(chat_id, session, 0)
+    if data == "home
