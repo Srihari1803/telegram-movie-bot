@@ -1,4 +1,4 @@
-"""Telegram movie-search bot with Poster support."""
+"""Telegram movie-search bot with Poster support and exact grouping."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html.parser import HTMLParser
 from pathlib import Path
@@ -92,6 +92,7 @@ class SearchSession:
     page: int = 0
     search_time: float = 0.0
     cover_img: str = ""
+    combos: list[tuple[str, str]] = field(default_factory=list)
 
 _search_sessions: dict[int, SearchSession] = {}
 _search_modes: dict[int, str] = {}
@@ -213,7 +214,7 @@ def delete_remote(scope: str) -> None:
         supabase_request("bot_cache", method="DELETE", query={"query": "not.is.null"})
 
 # ---------------------------------------------------------------------------
-# Scraper Logic (Now with Poster Extraction)
+# Scraper Logic
 # ---------------------------------------------------------------------------
 
 class LinkParser(HTMLParser):
@@ -237,7 +238,6 @@ class LinkParser(HTMLParser):
             if alt and len(alt) > len(self.best_attr):
                 self.best_attr = alt
             
-            # Extract image URL (checks standard and lazy-loaded attributes)
             src = attr_dict.get("src") or attr_dict.get("data-src") or attr_dict.get("data-original") or attr_dict.get("data-lazy-src")
             if src and not src.startswith("data:") and len(src) > 5:
                 self.best_img = src
@@ -446,7 +446,7 @@ def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str, s
                     continue
                 score = score_link(title, absolute, label)
                 if score > 0:
-                    # Fix relative image URLs
+                    # Convert relative image URLs to absolute URLs so Telegram can load them
                     if img_src and img_src.startswith("//"): img_src = "https:" + img_src
                     elif img_src and img_src.startswith("/"): img_src = urljoin(site_url, img_src)
                     
@@ -468,7 +468,7 @@ def search_all_sites(title: str) -> list[tuple[str, str, str, str]]:
     if not sites: return []
         
     merged_results = []
-    with ThreadPoolExecutor(max_workers=8) as executor: # Reduced workers to prevent IP bans
+    with ThreadPoolExecutor(max_workers=8) as executor: 
         future_to_site = {executor.submit(search_single_site, site, title): site for site in sites}
         for future in as_completed(future_to_site):
             try:
@@ -476,9 +476,7 @@ def search_all_sites(title: str) -> list[tuple[str, str, str, str]]:
                 merged_results.extend(res)
             except Exception: pass
             
-    # MASSIVE FALLBACK FIX: Do ONE single DuckDuckGo search instead of 20
     if len(merged_results) < 3:
-        LOGGER.info("Direct scraping failed. Falling back to single DDG search.")
         ddg_url = f"https://html.duckduckgo.com/html/?q={quote_plus(title)}+watch+online"
         try:
             body = fetch(ddg_url, timeout=6)
@@ -490,14 +488,13 @@ def search_all_sites(title: str) -> list[tuple[str, str, str, str]]:
                 if "uddg=" in href:
                     clean_href = unquote(href.split("uddg=")[1].split("&")[0])
                     dom = normalise_domain(clean_href)
-                    # Only keep the result if the domain is in our sites.json
                     if dom in ALL_SITE_DOMAINS and clean_href not in seen_urls:
                         score = score_link(title, clean_href, label)
                         if score > 0:
                             seen_urls.add(clean_href)
+                            if img_src and img_src.startswith("//"): img_src = "https:" + img_src
                             merged_results.append((dom, clean_href, label or title, img_src))
-        except Exception as e:
-            LOGGER.error("DDG fallback failed: %s", e)
+        except Exception: pass
             
     return merged_results
 
@@ -566,7 +563,6 @@ def send_result_page(chat_id: int, session: SearchSession, page: int) -> None:
     text = result_page_text(session, session.page)
     markup = result_page_markup(session, session.page)
 
-    # Try to send with Poster if we found one
     if session.cover_img and page == 0:
         try:
             telegram("sendPhoto", chat_id=chat_id, photo=session.cover_img, caption=text, parse_mode="HTML", reply_markup=markup)
@@ -574,7 +570,6 @@ def send_result_page(chat_id: int, session: SearchSession, page: int) -> None:
         except Exception as e:
             LOGGER.warning("Failed to send photo: %s. Falling back to text.", e)
 
-    # Fallback to text
     telegram("sendMessage", chat_id=chat_id, text=text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
 
 def escape(text: str) -> str:
@@ -734,17 +729,26 @@ def handle_message(message: dict) -> None:
             
             parsed_results.append({"site": s, "url": u, "title": clean_label, "year": found_year})
             
-            # Grab the first valid poster we find
             if img and not best_img:
                 best_img = img
 
-        unique_years = set(r["year"] for r in parsed_results if r["year"])
+        # SORTING FIX: Group identical titles and years together
+        parsed_results.sort(key=lambda x: (x["title"].lower(), x["year"], x["site"]))
+
+        # DISAMBIGUATION FIX: Group by exact title & year combinations
+        unique_combos = list(set((r["title"], r["year"]) for r in parsed_results))
+        unique_combos.sort() # Sort alphabetically by title, then year
         
-        if not year and len(unique_years) > 1:
-            questions = [(f"📅 Year: {y}", f"filter_year:{y}") for y in sorted(unique_years)]
-            session = SearchSession(query=title, media_type=category, results=parsed_results, page=-1, search_time=search_time)
+        if not year and len(unique_combos) > 1:
+            questions = []
+            for idx, (t, y) in enumerate(unique_combos):
+                label = f"📅 {y} - {t}" if y else f"🎬 {t}"
+                questions.append((label, f"filter_combo:{idx}"))
+            
+            session = SearchSession(query=title, media_type=category, results=parsed_results, page=-1, search_time=search_time, combos=unique_combos)
             _search_sessions[chat_id] = session
-            msg_text = f'⚠️ Multiple years found for: "{title}"\n\nPlease select the correct year to narrow the search:'
+            
+            msg_text = f'⚠️ Multiple matches found for: "{title}"\n\nPlease select the exact movie you are looking for:'
             telegram("sendMessage", chat_id=chat_id, text=msg_text, reply_markup=ask_question_markup(questions))
             return
 
@@ -783,16 +787,22 @@ def handle_callback_query(callback_query: dict) -> None:
         _search_modes[chat_id] = media_type
         send(chat_id, f"Send a {media_type} title to search.")
         return
-    if data.startswith("filter_year:"):
-        try: year = data.split(":", 1)[1]
+    
+    if data.startswith("filter_combo:"):
+        try: idx = int(data.split(":", 1)[1])
         except ValueError: return
         session = _search_sessions.get(chat_id)
-        if not session: return
-        filtered = [r for r in session.results if r["year"] == year]
-        new_session = SearchSession(query=f"{session.query} ({year})", media_type=session.media_type, results=filtered, search_time=session.search_time, cover_img=session.cover_img)
+        if not session or not session.combos: return
+        
+        exact_title, exact_year = session.combos[idx]
+        filtered = [r for r in session.results if r["title"] == exact_title and r["year"] == exact_year]
+        
+        query_str = f"{exact_title} ({exact_year})" if exact_year else exact_title
+        new_session = SearchSession(query=query_str, media_type=session.media_type, results=filtered, search_time=session.search_time, cover_img=session.cover_img)
         _search_sessions[chat_id] = new_session
         send_result_page(chat_id, new_session, 0)
         return
+
     if data.startswith("results:"):
         try: page = int(data.split(":", 1)[1])
         except ValueError: return
@@ -807,8 +817,6 @@ def handle_callback_query(callback_query: dict) -> None:
         
         try:
             if isinstance(message_id, int):
-                # Telegram API limitation: Cannot edit a photo message into a text message. 
-                # We must delete and resend if paginating.
                 telegram("deleteMessage", chat_id=chat_id, message_id=message_id)
         except Exception: pass
         
