@@ -720,13 +720,77 @@ def handle_message(message: dict) -> None:
     if not isinstance(chat_id, int) or not text:
         return
 
-    # Strip weird invisible characters that sometimes come from mobile keyboards
+    # 1. Clean the text
     text = text.replace("\u200b", "").strip()
     LOGGER.info("Received message from %s: %s", chat_id, text)
     
-    command, _, argument = text.partition(" ")
-    command = command.lstrip("/").split("@", 1)[0].lower()
+    # 2. Check if it's a command (matches "/command" exactly at the start)
+    if text.startswith("/"):
+        # Extract the exact command word (ignoring @botname)
+        cmd_match = re.match(r"^/([a-zA-Z0-9_]+)", text)
+        command = cmd_match.group(1).lower() if cmd_match else ""
+        
+        # Extract argument (everything after the first space)
+        _, _, argument = text.partition(" ")
+        argument = argument.strip()
 
+        if command in {"start", "help"}:
+            send(chat_id, "🎥 Welcome to the Movie Bot!\n\nSend me a movie or TV show title to search across all configured sites.\nChoose a category below or just type a title.", home_markup())
+            return
+
+        if command == "about":
+            send(chat_id, "⚡ Direct Link Scraper\n\nThis bot searches configured movie sites directly to find the exact movie page link you need, avoiding fake links and homepages.")
+            return
+
+        if command == "favorites":
+            rows = list_favorites(chat_id)
+            reply = "\n".join(f"{escape(title)}\n{url}" for title, url in rows) or "No favorites yet."
+            send(chat_id, reply)
+            return
+
+        if command == "history":
+            rows = list_history(chat_id)
+            reply = "\n".join(f"{escape(category)}: {escape(title)}" for title, category in rows) or "No search history yet."
+            send(chat_id, reply)
+            return
+
+        if command == "favorite":
+            if "|" not in argument:
+                send(chat_id, "Usage: /favorite <title> | <url>")
+                return
+            title, url = (part.strip() for part in argument.split("|", 1))
+            if not title or not valid_site(url):
+                send(chat_id, "Provide a title and valid http(s) URL.")
+                return
+            save_favorite(chat_id, title, url)
+            send(chat_id, "Saved to favorites.")
+            return
+
+        if command in {"deletecache", "deletestorage", "deleteall"}:
+            if chat_id != MASTER_CHAT_ID:
+                send(chat_id, "This command is restricted.")
+                return
+            if not argument:
+                _pending_passwords[chat_id] = (command, time.time())
+                send(chat_id, "Send the password in your next message.")
+                return
+            if not MASTER_DELETE_PASSWORD or not hmac.compare_digest(argument, MASTER_DELETE_PASSWORD):
+                send(chat_id, "Password required or invalid password.")
+                return
+            delete_for_master(chat_id, command)
+            return
+
+        if command == "masterstatus":
+            if chat_id != MASTER_CHAT_ID:
+                return
+            send(chat_id, "Bot is running.\nSearch: Direct Site Scraper\nBackend: " + ("Supabase" if supabase_enabled() else "local SQLite"))
+            return
+
+        # If it's a command but not recognized
+        send(chat_id, "Unknown command. Just type a movie title (without a /) to search!")
+        return
+
+    # 3. Normal text flow
     pending = _pending_passwords.get(chat_id)
     if pending:
         pending_command, created_at = pending
@@ -741,68 +805,14 @@ def handle_message(message: dict) -> None:
             send(chat_id, "Password required or invalid password.")
         return
 
-    if command in {"start", "help"}:
-        send(chat_id, "🎥 Welcome to the Movie Bot!\n\nSend me a movie or TV show title to search across all configured sites.\nChoose a category below or just type a title.", home_markup())
-        return
-
-    if command == "about":
-        send(chat_id, "⚡ Direct Link Scraper\n\nThis bot searches configured movie sites directly to find the exact movie page link you need, avoiding fake links and homepages.")
-        return
-
-    if command == "favorites":
-        rows = list_favorites(chat_id)
-        reply = "\n".join(f"{escape(title)}\n{url}" for title, url in rows) or "No favorites yet."
-        send(chat_id, reply)
-        return
-
-    if command == "history":
-        rows = list_history(chat_id)
-        reply = "\n".join(f"{escape(category)}: {escape(title)}" for title, category in rows) or "No search history yet."
-        send(chat_id, reply)
-        return
-
-    if command == "favorite":
-        if "|" not in argument:
-            send(chat_id, "Usage: /favorite <title> | <url>")
-            return
-        title, url = (part.strip() for part in argument.split("|", 1))
-        if not title or not valid_site(url):
-            send(chat_id, "Provide a title and valid http(s) URL.")
-            return
-        save_favorite(chat_id, title, url)
-        send(chat_id, "Saved to favorites.")
-        return
-
-    if command in {"deletecache", "deletestorage", "deleteall"}:
-        if chat_id != MASTER_CHAT_ID:
-            send(chat_id, "This command is restricted.")
-            return
-        if not argument.strip():
-            _pending_passwords[chat_id] = (command, time.time())
-            send(chat_id, "Send the password in your next message.")
-            return
-        if not MASTER_DELETE_PASSWORD or not hmac.compare_digest(argument.strip(), MASTER_DELETE_PASSWORD):
-            send(chat_id, "Password required or invalid password.")
-            return
-        delete_for_master(chat_id, command)
-        return
-
-    if command == "masterstatus":
-        if chat_id != MASTER_CHAT_ID:
-            return
-        send(chat_id, "Bot is running.\nSearch: Direct Site Scraper\nBackend: " + ("Supabase" if supabase_enabled() else "local SQLite"))
-        return
-
-    # If the text starts with a "/" but didn't match any of the above commands, STOP.
-    if text.startswith("/"):
-        send(chat_id, "Unknown command. Just type a movie title (without a /) to search!")
-        return
-
-    category = "tv" if command == "tv" else "movie"
-    if command in {"movie", "tv"}:
+    # Check if user prefixed with /movie or /tv
+    parts = text.split(" ", 1)
+    if parts[0].lower() in {"/movie", "/tv"}:
+        category = parts[0].lower().replace("/", "")
+        title = parts[1].strip() if len(parts) > 1 else ""
         _search_modes[chat_id] = category
-        title = argument.strip()
     else:
+        category = _search_modes.get(chat_id, "movie")
         title = text
 
     if not title:
