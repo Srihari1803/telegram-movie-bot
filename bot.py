@@ -92,7 +92,7 @@ class SearchSession:
     page: int = 0
     search_time: float = 0.0
     cover_img: str = ""
-    combos: list[tuple[str, str]] = field(default_factory=list)
+    combos: list[str] = field(default_factory=list)
 
 _search_sessions: dict[int, SearchSession] = {}
 _search_modes: dict[int, str] = {}
@@ -133,7 +133,6 @@ def load_sites() -> dict[str, list[str]]:
     }
 
 SITES = load_sites()
-# Moved this down to ensure normalise_domain is defined
 ALL_SITE_DOMAINS = set(normalise_domain(url) for urls in SITES.values() for url in urls)
 
 def supabase_request(table: str, method: str = "GET", query: dict | None = None, payload: object = None) -> list[dict]:
@@ -736,20 +735,21 @@ def handle_message(message: dict) -> None:
         # SORTING FIX: Group identical titles and years together
         parsed_results.sort(key=lambda x: (x["title"].lower(), x["year"], x["site"]))
 
-        # DISAMBIGUATION FIX: Group by exact title & year combinations
-        unique_combos = list(set((r["title"], r["year"]) for r in parsed_results))
-        unique_combos.sort() # Sort alphabetically by title, then year
+        # DISAMBIGUATION FIX: Ask for Year ONLY if there are multiple years.
+        # This ignores messy title variations like "Watch Spider-Man online" vs "Spider-Man (2026)"
+        unique_years = set(r["year"] for r in parsed_results if r["year"])
+        unique_years_sorted = sorted(list(unique_years), reverse=True)
         
-        if not year and len(unique_combos) > 1:
+        if not year and len(unique_years_sorted) > 1:
+            # We only ask for the year, which is much cleaner!
             questions = []
-            for idx, (t, y) in enumerate(unique_combos):
-                label = f"📅 {y} - {t}" if y else f"🎬 {t}"
-                questions.append((label, f"filter_combo:{idx}"))
+            for idx, y in enumerate(unique_years_sorted):
+                questions.append((f"📅 Year: {y}", f"filter_year:{y}"))
             
-            session = SearchSession(query=title, media_type=category, results=parsed_results, page=-1, search_time=search_time, combos=unique_combos)
+            session = SearchSession(query=title, media_type=category, results=parsed_results, page=-1, search_time=search_time, combos=unique_years_sorted)
             _search_sessions[chat_id] = session
             
-            msg_text = f'⚠️ Multiple matches found for: "{title}"\n\nPlease select the exact movie you are looking for:'
+            msg_text = f'⚠️ Multiple years found for: "{title}"\n\nPlease select the correct year to narrow the search:'
             telegram("sendMessage", chat_id=chat_id, text=msg_text, reply_markup=ask_question_markup(questions))
             return
 
@@ -789,16 +789,16 @@ def handle_callback_query(callback_query: dict) -> None:
         send(chat_id, f"Send a {media_type} title to search.")
         return
     
-    if data.startswith("filter_combo:"):
-        try: idx = int(data.split(":", 1)[1])
+    if data.startswith("filter_year:"):
+        try: target_year = data.split(":", 1)[1]
         except ValueError: return
         session = _search_sessions.get(chat_id)
-        if not session or not session.combos: return
+        if not session: return
         
-        exact_title, exact_year = session.combos[idx]
-        filtered = [r for r in session.results if r["title"] == exact_title and r["year"] == exact_year]
+        # Filter by year, ignoring the title variations
+        filtered = [r for r in session.results if r["year"] == target_year]
         
-        query_str = f"{exact_title} ({exact_year})" if exact_year else exact_title
+        query_str = f"{session.query} ({target_year})"
         new_session = SearchSession(query=query_str, media_type=session.media_type, results=filtered, search_time=session.search_time, cover_img=session.cover_img)
         _search_sessions[chat_id] = new_session
         send_result_page(chat_id, new_session, 0)
