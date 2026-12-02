@@ -13,7 +13,7 @@ import re
 import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html.parser import HTMLParser
 from pathlib import Path
@@ -32,12 +32,14 @@ REQUEST_TIMEOUT = 12
 SEARCH_REQUEST_TIMEOUT = 5
 VERIFY_TIMEOUT = 5
 CACHE_TTL = 3600
-MAX_SEARCH_SITES = 16
-MAX_SEARCH_BATCHES = 3
-MAX_RESULTS = 10
-SEARCH_TIMEOUT = 28
 PASSWORD_PROMPT_TTL = 120
 MASTER_CHAT_ID = 5589716681
+TMDB_API_URL = "https://api.themoviedb.org/3"
+TMDB_ATTRIBUTION = (
+    "This product uses the TMDB API but is not endorsed or certified by TMDB."
+)
+TMDB_RESULTS_PER_PAGE = 5
+TMDB_RESULTS_LIMIT = 20
 
 STOPWORDS = {
     "a", "an", "the", "of", "and", "in", "on", "at", "to", "for", "with", "by",
@@ -105,13 +107,26 @@ load_env()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
+TMDB_REGION = os.getenv("TMDB_REGION", "US").strip().upper()
+TMDB_LANGUAGE = os.getenv("TMDB_LANGUAGE", "en-US").strip()
 MASTER_DELETE_PASSWORD = os.getenv(
     "MASTER_DELETE_PASSWORD",
     "New_Creation",
 )
 
 _pending_passwords: dict[int, tuple[str, float]] = {}
-_search_pages: dict[int, tuple[list[tuple[str, str]], int]] = {}
+@dataclass
+class SearchSession:
+    query: str
+    media_type: str
+    results: list[dict]
+    region: str
+    page: int = 0
+
+
+_search_sessions: dict[int, SearchSession] = {}
+_search_modes: dict[int, str] = {}
 _alert_lock = threading.Lock()
 _last_alert: dict[str, float] = {}
 
@@ -137,8 +152,33 @@ def db() -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS cache "
         "(query TEXT PRIMARY KEY, response TEXT, created_at INTEGER)"
     )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS preferences "
+        "(chat_id INTEGER PRIMARY KEY, region TEXT NOT NULL)"
+    )
     connection.commit()
     return connection
+
+
+def get_chat_region(chat_id: int) -> str:
+    connection = db()
+    row = connection.execute(
+        "SELECT region FROM preferences WHERE chat_id=?",
+        (chat_id,),
+    ).fetchone()
+    connection.close()
+    region = row[0] if row else TMDB_REGION
+    return region if re.fullmatch(r"[A-Z]{2}", region) else "US"
+
+
+def set_chat_region(chat_id: int, region: str) -> None:
+    connection = db()
+    connection.execute(
+        "INSERT OR REPLACE INTO preferences (chat_id,region) VALUES(?,?)",
+        (chat_id, region),
+    )
+    connection.commit()
+    connection.close()
 
 
 def valid_site(value: object) -> bool:
@@ -219,7 +259,7 @@ def notify_master(subject: str, details: str) -> None:
         LOGGER.error("Could not notify master: %s", exc)
 
 
-def remote_cache_get(key: str) -> list[tuple[str, str]] | None:
+def remote_cache_get(key: str) -> object | None:
     rows = supabase_request(
         "bot_cache",
         query={
@@ -235,15 +275,14 @@ def remote_cache_get(key: str) -> list[tuple[str, str]] | None:
     if int(time.time()) - int(rows[0]["created_at"]) >= CACHE_TTL:
         return None
 
-    cached = [tuple(item) for item in rows[0]["response"]]
-    return cached or None
+    return rows[0]["response"]
 
 
 def remote_cache_put(
     key: str,
-    results: list[tuple[str, str]],
+    results: object,
 ) -> None:
-    if results:
+    if results is not None:
         supabase_request(
             "bot_cache",
             method="POST",
@@ -253,6 +292,49 @@ def remote_cache_put(
                 "created_at": int(time.time()),
             },
         )
+
+
+def cached_payload(key: str) -> object | None:
+    if supabase_enabled():
+        try:
+            cached = remote_cache_get(key)
+            if cached is not None:
+                return cached
+        except Exception as exc:
+            LOGGER.warning("Supabase cache read failed: %s", exc)
+
+    connection = db()
+    row = connection.execute(
+        "SELECT response,created_at FROM cache WHERE query=?",
+        (key,),
+    ).fetchone()
+    connection.close()
+
+    if not row or int(time.time()) - int(row[1]) >= CACHE_TTL:
+        return None
+
+    try:
+        return json.loads(row[0])
+    except json.JSONDecodeError as exc:
+        LOGGER.warning("Ignoring invalid local cache for %s: %s", key, exc)
+        return None
+
+
+def store_cached_payload(key: str, payload: object) -> None:
+    if supabase_enabled():
+        try:
+            remote_cache_put(key, payload)
+        except Exception as exc:
+            LOGGER.warning("Supabase cache write failed: %s", exc)
+
+    connection = db()
+    connection.execute(
+        "INSERT OR REPLACE INTO cache (query,response,created_at) "
+        "VALUES(?,?,?)",
+        (key, json.dumps(payload), int(time.time())),
+    )
+    connection.commit()
+    connection.close()
 
 
 def save_history(
@@ -925,102 +1007,147 @@ def search_site(
     return verified
 
 
+def tmdb_request(path: str, params: dict[str, str]) -> dict:
+    if not TMDB_API_KEY:
+        raise RuntimeError(
+            "TMDB_API_KEY is missing. Add your TMDB API key to the Pi's .env file."
+        )
+
+    query = urlencode({"api_key": TMDB_API_KEY, **params})
+    request = Request(
+        f"{TMDB_API_URL}{path}?{query}",
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "TelegramMovieBot/2.0",
+        },
+    )
+    try:
+        with urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        LOGGER.warning("TMDB request failed with HTTP %s", exc.code)
+        if exc.code == 401:
+            raise RuntimeError("TMDB rejected the API key. Check TMDB_API_KEY.") from exc
+        if exc.code == 429:
+            raise RuntimeError("TMDB rate limit reached. Try again shortly.") from exc
+        raise RuntimeError(f"TMDB request failed (HTTP {exc.code}).") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("TMDB returned an invalid response.") from exc
+
+    if not isinstance(data, dict):
+        raise RuntimeError("TMDB returned an unexpected response.")
+    return data
+
+
+def normalize_tmdb_results(payload: dict, media_type: str) -> list[dict]:
+    results: list[dict] = []
+    for item in payload.get("results", []):
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title") or item.get("name")
+        result_id = item.get("id")
+        if not isinstance(title, str) or not isinstance(result_id, int):
+            continue
+        title = title.strip()
+        if not title:
+            continue
+
+        release_date = item.get("release_date") or item.get("first_air_date") or ""
+        rating = item.get("vote_average")
+        results.append(
+            {
+                "id": result_id,
+                "title": title.strip(),
+                "year": release_date[:4] if isinstance(release_date, str) else "",
+                "overview": str(item.get("overview") or "").strip(),
+                "rating": float(rating) if isinstance(rating, (int, float)) else 0.0,
+                "poster_path": item.get("poster_path"),
+                "media_type": media_type,
+            }
+        )
+    return results
+
+
 def search(
     title: str,
-    category: str,
-) -> list[tuple[str, str]]:
-    title = canonical_title(title)
-    key = f"{category}:{title.lower().strip()}"
+    media_type: str,
+    region: str,
+    endpoint: str | None = None,
+) -> list[dict]:
+    title = " ".join(title.split())
+    endpoint = endpoint or f"/search/{media_type}"
+    cache_key = (
+        f"tmdb:search:{region}:{TMDB_LANGUAGE}:"
+        f"{endpoint}:{media_type}:{title.casefold()}"
+    )
+    cached = cached_payload(cache_key)
+    if isinstance(cached, list) and all(isinstance(item, dict) for item in cached):
+        return cached
 
-    if supabase_enabled():
-        try:
-            cached = remote_cache_get(key)
-            if cached is not None:
-                usable = [
-                    item
-                    for item in cached
-                    if relevant_result(title, item[0], item[1])
-                ]
-                if usable:
-                    return usable[:MAX_RESULTS]
-        except Exception as exc:
-            LOGGER.warning("Supabase cache read failed: %s", exc)
-
-    connection = db()
-    row = connection.execute(
-        "SELECT response,created_at FROM cache WHERE query=?",
-        (key,),
-    ).fetchone()
-
-    if row and int(time.time()) - row[1] < CACHE_TTL:
-        cached = [tuple(item) for item in json.loads(row[0])]
-        cached = [
-            item
-            for item in cached
-            if relevant_result(title, item[0], item[1])
-        ]
-        if cached:
-            connection.close()
-            return cached[:MAX_RESULTS]
-
-    sites = SITES.get(category, [])
-    results: list[tuple[str, str]] = []
-    seen_urls: set[str] = set()
-    search_deadline = time.monotonic() + SEARCH_TIMEOUT
-
-    for batch_start in range(0, len(sites), MAX_SEARCH_SITES):
-        if time.monotonic() >= search_deadline:
-            break
-
-        if batch_start // MAX_SEARCH_SITES >= MAX_SEARCH_BATCHES:
-            break
-
-        batch = sites[batch_start:batch_start + MAX_SEARCH_SITES]
-        pool = ThreadPoolExecutor(max_workers=min(8, max(1, len(batch))))
-        futures = [
-            pool.submit(search_site, site, title, category)
-            for site in batch
-        ]
-
-        try:
-            remaining = max(0.1, search_deadline - time.monotonic())
-            for future in as_completed(futures, timeout=remaining):
-                try:
-                    for item in future.result():
-                        if item[0] not in seen_urls:
-                            seen_urls.add(item[0])
-                            results.append(item)
-                except Exception as exc:
-                    LOGGER.warning("Search worker failed: %s", exc)
-
-                if len(results) >= MAX_RESULTS:
-                    break
-        except TimeoutError:
-            LOGGER.debug("Search stopped after %s seconds", SEARCH_TIMEOUT)
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-
-        if len(results) >= MAX_RESULTS:
-            break
-
-    results = results[:MAX_RESULTS]
-
-    if results:
-        if supabase_enabled():
-            try:
-                remote_cache_put(key, results)
-            except Exception as exc:
-                LOGGER.warning("Supabase cache write failed: %s", exc)
-
-        sql_insert = "INSERT OR REPLACE INTO cache (query,response,created_at) VALUES(?,?,?)"
-        connection.execute(
-            sql_insert,
-            (key, json.dumps(results), int(time.time())),
+    params = {"language": TMDB_LANGUAGE}
+    if endpoint.startswith("/search/"):
+        params.update(
+            {
+                "query": title,
+                "page": "1",
+                "include_adult": "false",
+            }
         )
-        connection.commit()
+        if media_type == "movie":
+            params["region"] = region
 
-    connection.close()
+    results = normalize_tmdb_results(tmdb_request(endpoint, params), media_type)
+    results = results[:TMDB_RESULTS_LIMIT]
+    store_cached_payload(cache_key, results)
     return results
+
+
+def watch_providers(
+    media_type: str,
+    tmdb_id: int,
+    region: str,
+) -> dict:
+    cache_key = f"tmdb:watch:{region}:{media_type}:{tmdb_id}"
+    cached = cached_payload(cache_key)
+    if isinstance(cached, dict):
+        return cached
+
+    payload = tmdb_request(
+        f"/{media_type}/{tmdb_id}/watch/providers",
+        {},
+    )
+    region_data = payload.get("results", {}).get(region, {})
+    if not isinstance(region_data, dict):
+        region_data = {}
+
+    watch_link = region_data.get("link")
+    if not isinstance(watch_link, str):
+        watch_link = f"https://www.themoviedb.org/{media_type}/{tmdb_id}/watch?locale={region}"
+    parsed_link = urlparse(watch_link)
+    if (
+        parsed_link.scheme != "https"
+        or parsed_link.hostname not in {"themoviedb.org", "www.themoviedb.org"}
+    ):
+        watch_link = f"https://www.themoviedb.org/{media_type}/{tmdb_id}/watch?locale={region}"
+
+    provider_groups = {}
+    for key in ("flatrate", "free", "ads", "rent", "buy"):
+        entries = region_data.get(key, [])
+        if isinstance(entries, list):
+            names = [
+                str(entry["provider_name"])
+                for entry in entries
+                if isinstance(entry, dict) and entry.get("provider_name")
+            ]
+            if names:
+                provider_groups[key] = list(dict.fromkeys(names))
+
+    result = {
+        "link": watch_link,
+        "providers": provider_groups,
+    }
+    store_cached_payload(cache_key, result)
+    return result
 
 
 def telegram(
@@ -1066,49 +1193,169 @@ def send(
     telegram("sendMessage", **params)
 
 
-def result_page_markup(
-    chat_id: int,
-    page: int,
-    page_count: int,
-) -> dict:
-    del chat_id
-    buttons: list[dict] = []
+def home_markup() -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "Movies", "callback_data": "mode:movie"},
+                {"text": "TV Shows", "callback_data": "mode:tv"},
+            ],
+            [
+                {"text": "Trending Movies", "callback_data": "trend:movie"},
+                {"text": "Trending TV", "callback_data": "trend:tv"},
+            ],
+            [
+                {"text": "Region", "callback_data": "regions"},
+                {"text": "Favorites", "callback_data": "favorites"},
+            ],
+            [{"text": "About", "callback_data": "about"}],
+        ]
+    }
+
+
+def regions_markup() -> dict:
+    regions = [
+        ("US", "US"), ("UK", "GB"), ("Canada", "CA"),
+        ("India", "IN"), ("Australia", "AU"),
+    ]
+    return {
+        "inline_keyboard": [
+            [
+                {"text": label, "callback_data": f"region:{region}"}
+                for label, region in regions[index:index + 2]
+            ]
+            for index in range(0, len(regions), 2)
+        ] + [[{"text": "Home", "callback_data": "home"}]]
+    }
+
+
+def result_page_markup(session: SearchSession, page: int) -> dict:
+    page_count = max(
+        1,
+        (len(session.results) + TMDB_RESULTS_PER_PAGE - 1)
+        // TMDB_RESULTS_PER_PAGE,
+    )
+    start = page * TMDB_RESULTS_PER_PAGE
+    keyboard: list[list[dict[str, str]]] = []
+    for index, result in enumerate(
+        session.results[start:start + TMDB_RESULTS_PER_PAGE],
+        start,
+    ):
+        year = f" ({result['year']})" if result["year"] else ""
+        label = f"{result['title']}{year}"
+        keyboard.append(
+            [{
+                "text": label[:60],
+                "callback_data": f"select:{index}",
+            }]
+        )
+
+    navigation = []
     if page > 0:
-        buttons.append(
-            {
-                "text": "Previous",
-                "callback_data": f"results:{page - 1}",
-            }
+        navigation.append(
+            {"text": "Previous", "callback_data": f"results:{page - 1}"}
         )
     if page + 1 < page_count:
-        buttons.append(
-            {
-                "text": "Next",
-                "callback_data": f"results:{page + 1}",
-            }
+        navigation.append(
+            {"text": "Next", "callback_data": f"results:{page + 1}"}
         )
-    return {"inline_keyboard": [buttons]} if buttons else {}
+    if navigation:
+        keyboard.append(navigation)
+    keyboard.append([{"text": "Home", "callback_data": "home"}])
+    return {"inline_keyboard": keyboard}
 
 
-def send_result_page(
-    chat_id: int,
-    results: list[tuple[str, str]],
-    page: int,
-) -> None:
-    page_size = 5
-    page_count = (len(results) + page_size - 1) // page_size
-    page = max(0, min(page, page_count - 1))
-    start = page * page_size
-    current = results[start:start + page_size]
-
-    text = "\n\n".join(
-        f"{escape(label)}\n{url}"
-        for url, label in current
+def result_page_text(session: SearchSession, page: int) -> str:
+    page_count = max(
+        1,
+        (len(session.results) + TMDB_RESULTS_PER_PAGE - 1)
+        // TMDB_RESULTS_PER_PAGE,
     )
-    text += f"\n\nPage {page + 1}/{page_count}"
+    start = page * TMDB_RESULTS_PER_PAGE
+    current = session.results[start:start + TMDB_RESULTS_PER_PAGE]
+    entries = []
+    for result in current:
+        year = f" - {result['year']}" if result["year"] else ""
+        rating = f" - Rating {result['rating']:.1f}" if result["rating"] else ""
+        entries.append(f"- {result['title']}{year}{rating}")
+    return (
+        f'Search results for "{session.query}"\n\n'
+        + "\n".join(entries)
+        + f"\n\nPage {page + 1}/{page_count} - Region {session.region}"
+    )
 
-    markup = result_page_markup(chat_id, page, page_count)
-    send(chat_id, text, markup if markup else None)
+
+def send_result_page(chat_id: int, session: SearchSession, page: int) -> None:
+    page_count = max(
+        1,
+        (len(session.results) + TMDB_RESULTS_PER_PAGE - 1)
+        // TMDB_RESULTS_PER_PAGE,
+    )
+    session.page = max(0, min(page, page_count - 1))
+    send(
+        chat_id,
+        result_page_text(session, session.page),
+        result_page_markup(session, session.page),
+    )
+
+
+def send_title_details(chat_id: int, index: int) -> None:
+    session = _search_sessions.get(chat_id)
+    if not session or not 0 <= index < len(session.results):
+        send(chat_id, "Those search results have expired. Start a new search.")
+        return
+
+    item = session.results[index]
+    year = f" ({item['year']})" if item["year"] else ""
+    text = f"{item['title']}{year}\n"
+    if item["rating"]:
+        text += f"Rating: {item['rating']:.1f}/10\n"
+    if item["overview"]:
+        text += f"\n{item['overview']}\n"
+
+    try:
+        availability = watch_providers(
+            session.media_type,
+            item["id"],
+            session.region,
+        )
+        providers = availability["providers"]
+        labels = {
+            "flatrate": "Subscription",
+            "free": "Free",
+            "ads": "With ads",
+            "rent": "Rent",
+            "buy": "Buy",
+        }
+        provider_lines = [
+            f"{labels[key]}: {', '.join(names)}"
+            for key, names in providers.items()
+        ]
+        if provider_lines:
+            text += "\nWhere to watch:\n" + "\n".join(provider_lines)
+        else:
+            text += f"\nNo provider listings found for {session.region}."
+        watch_link = availability["link"]
+    except Exception as exc:
+        LOGGER.warning("Could not load TMDB providers: %s", exc)
+        watch_link = (
+            f"https://www.themoviedb.org/{session.media_type}/"
+            f"{item['id']}/watch?locale={session.region}"
+        )
+        text += "\nProvider availability is temporarily unavailable."
+
+    text += (
+        "\n\nAvailability powered by JustWatch.\n"
+        "This product uses the TMDB API but is not endorsed or certified by TMDB."
+    )
+    keyboard = [
+        [{"text": "Official availability", "url": watch_link}],
+        [
+            {"text": "Save", "callback_data": f"favorite:{index}"},
+            {"text": "Results", "callback_data": f"results:{session.page}"},
+        ],
+    ]
+    send(chat_id, text, {"inline_keyboard": keyboard})
 
 
 def escape(text: str) -> str:
@@ -1168,19 +1415,18 @@ def category_command(command: str) -> str:
     return {
         "movie": "movie",
         "tv": "tv",
-        "anime": "anime",
-        "game": "game",
+        "anime": "tv",
     }.get(command, "movie")
 
 
 def public_commands() -> list[dict[str, str]]:
     return [
-        {"command": "start", "description": "Show help"},
+        {"command": "start", "description": "Open the discovery menu"},
         {"command": "movie", "description": "Search for a movie"},
         {"command": "tv", "description": "Search for a TV show"},
-        {"command": "anime", "description": "Search for anime"},
-        {"command": "game", "description": "Search for a game"},
-        {"command": "sites", "description": "Show configured sites"},
+        {"command": "anime", "description": "Search anime (TV titles)"},
+        {"command": "region", "description": "Set your availability region"},
+        {"command": "about", "description": "About data and attribution"},
         {"command": "favorites", "description": "Show favorites"},
         {"command": "history", "description": "Show search history"},
     ]
@@ -1219,18 +1465,40 @@ def handle_message(message: dict) -> None:
     if command in {"start", "help"}:
         send(
             chat_id,
-            "Send a title or use /movie, /tv, /anime, or "
-            "/game followed by a title.\n"
-            "Example: /movie Inception",
+            "Discover movies and TV, find official availability, "
+            "and save favorites.\n"
+            f"Your region: {get_chat_region(chat_id)}. "
+            "Choose a category or send a title.",
+            home_markup(),
+        )
+        return
+
+    if command == "region":
+        send(
+            chat_id,
+            f"Choose your availability region (current: {get_chat_region(chat_id)}).",
+            regions_markup(),
+        )
+        return
+
+    if command == "about":
+        send(
+            chat_id,
+            "Movie and TV metadata and availability are provided by TMDB. "
+            "Availability is powered by JustWatch.\n\n"
+            f"{TMDB_ATTRIBUTION}\n"
+            "TMDB: https://www.themoviedb.org/\n"
+            "TMDB logo and brand assets: "
+            "https://www.themoviedb.org/about/logos-attribution",
         )
         return
 
     if command == "sites":
-        counts = ", ".join(
-            f"{key}: {len(value)}"
-            for key, value in SITES.items()
+        send(
+            chat_id,
+            "Search uses TMDB metadata and official availability listings "
+            "powered by JustWatch. No third-party download sites are searched.",
         )
-        send(chat_id, f"Configured search sites: {counts or 'none'}")
         return
 
     if command == "favorites":
@@ -1289,46 +1557,57 @@ def handle_message(message: dict) -> None:
         send(
             chat_id,
             "Bot is running.\n"
-            f"Sites: {sum(map(len, SITES.values()))}\n"
+            "Search: TMDB\n"
             "Backend: "
             + ("Supabase" if supabase_enabled() else "local SQLite"),
         )
         return
 
+    if command == "game":
+        send(chat_id, "Game search is not supported. Use /movie or /tv.")
+        return
+
     category = (
         category_command(command)
-        if command in {"movie", "tv", "anime", "game"}
-        else "movie"
+        if command in {"movie", "tv", "anime"}
+        else _search_modes.get(chat_id, "movie")
     )
+    if command in {"movie", "tv", "anime"}:
+        _search_modes[chat_id] = category
 
     title = (
         argument.strip()
-        if command in {"movie", "tv", "anime", "game"}
+        if command in {"movie", "tv", "anime"}
         else text
     )
 
     if not title:
-        send(chat_id, f"Usage: /{category} <title>")
+        _search_modes[chat_id] = category
+        send(chat_id, f"Send a {category} title to search.", home_markup())
         return
 
-    send(chat_id, f"Searching for {title}...")
+    region = get_chat_region(chat_id)
+    send(chat_id, f'Searching TMDB for "{title}" in {region}...')
 
     try:
-        results = search(title, category)
+        results = search(title, category, region)
         save_history(chat_id, title, category)
 
         if results:
-            _search_pages[chat_id] = (results, 0)
-            send_result_page(chat_id, results, 0)
-        else:
-            send(
-                chat_id,
-                "No matching links found. Try a different title.",
+            session = SearchSession(
+                query=title,
+                media_type=category,
+                results=results,
+                region=region,
             )
+            _search_sessions[chat_id] = session
+            send_result_page(chat_id, session, 0)
+        else:
+            send(chat_id, "No matching titles found. Try another title.")
 
     except Exception as exc:
         LOGGER.warning("Search failed: %s", exc)
-        send(chat_id, "The search service is temporarily unavailable.")
+        send(chat_id, str(exc))
 
 
 def handle_callback_query(callback_query: dict) -> None:
@@ -1346,49 +1625,140 @@ def handle_callback_query(callback_query: dict) -> None:
         except Exception as exc:
             LOGGER.warning("Could not answer callback query: %s", exc)
 
-    if not data.startswith("results:"):
+    if data == "home":
+        send(chat_id, "What would you like to discover?", home_markup())
         return
 
-    try:
-        page = int(data.split(":", 1)[1])
-    except ValueError:
-        return
-
-    state = _search_pages.get(chat_id)
-    if not state:
-        send(chat_id, "Search results expired.")
-        return
-
-    results, _old_page = state
-    page_size = 5
-    page_count = (len(results) + page_size - 1) // page_size
-    page = max(0, min(page, page_count - 1))
-    _search_pages[chat_id] = (results, page)
-
-    message_id = message.get("message_id")
-    if isinstance(message_id, int):
-        start = page * page_size
-        current = results[start:start + page_size]
-        text = "\n\n".join(
-            f"{escape(label)}\n{url}"
-            for url, label in current
+    if data == "about":
+        send(
+            chat_id,
+            "Movie and TV metadata and availability are provided by TMDB. "
+            "Availability is powered by JustWatch.\n\n"
+            f"{TMDB_ATTRIBUTION}\n"
+            "TMDB: https://www.themoviedb.org/\n"
+            "TMDB logo and brand assets: "
+            "https://www.themoviedb.org/about/logos-attribution",
         )
-        text += f"\n\nPage {page + 1}/{page_count}"
-        markup = result_page_markup(chat_id, page, page_count)
-        try:
-            telegram(
-                "editMessageText",
-                chat_id=chat_id,
-                message_id=message_id,
-                text=text,
-                disable_web_page_preview=True,
-                reply_markup=markup if markup else None,
-            )
+        return
+
+    if data == "regions":
+        send(
+            chat_id,
+            f"Choose your availability region (current: {get_chat_region(chat_id)}).",
+            regions_markup(),
+        )
+        return
+
+    if data.startswith("region:"):
+        region = data.split(":", 1)[1]
+        if region not in {"US", "GB", "CA", "IN", "AU"}:
+            send(chat_id, "That region is not supported.")
             return
+        set_chat_region(chat_id, region)
+        send(chat_id, f"Region updated to {region}.", home_markup())
+        return
+
+    if data.startswith("mode:"):
+        media_type = data.split(":", 1)[1]
+        if media_type not in {"movie", "tv"}:
+            return
+        _search_modes[chat_id] = media_type
+        send(chat_id, f"Send a {media_type} title to search.")
+        return
+
+    if data.startswith("trend:"):
+        media_type = data.split(":", 1)[1]
+        if media_type not in {"movie", "tv"}:
+            return
+        region = get_chat_region(chat_id)
+        try:
+            results = search(
+                "",
+                media_type,
+                region,
+                endpoint=f"/trending/{media_type}/week",
+            )
+            if not results:
+                send(chat_id, "No trending titles are available right now.")
+                return
+            session = SearchSession(
+                query=f"Trending {media_type}",
+                media_type=media_type,
+                results=results,
+                region=region,
+            )
+            _search_sessions[chat_id] = session
+            send_result_page(chat_id, session, 0)
+        except Exception as exc:
+            LOGGER.warning("Trending request failed: %s", exc)
+            send(chat_id, str(exc))
+        return
+
+    if data == "favorites":
+        rows = list_favorites(chat_id)
+        reply = "\n".join(
+            f"{escape(title)}\n{url}"
+            for title, url in rows
+        ) or "No favorites yet. Select a title and tap Save."
+        send(chat_id, reply, home_markup())
+        return
+
+    if data.startswith("favorite:"):
+        try:
+            index = int(data.split(":", 1)[1])
+        except ValueError:
+            return
+        session = _search_sessions.get(chat_id)
+        if not session or not 0 <= index < len(session.results):
+            send(chat_id, "Those search results have expired.")
+            return
+        item = session.results[index]
+        url = (
+            f"https://www.themoviedb.org/{session.media_type}/"
+            f"{item['id']}/watch?locale={session.region}"
+        )
+        save_favorite(chat_id, item["title"], url)
+        send(chat_id, f"Saved '{item['title']}' to favorites.")
+        return
+
+    if data.startswith("select:"):
+        try:
+            index = int(data.split(":", 1)[1])
+        except ValueError:
+            return
+        send_title_details(chat_id, index)
+        return
+
+    if data.startswith("results:"):
+        try:
+            page = int(data.split(":", 1)[1])
+        except ValueError:
+            return
+        session = _search_sessions.get(chat_id)
+        if not session:
+            send(chat_id, "Search results expired. Start a new search.")
+            return
+        page_count = max(
+            1,
+            (len(session.results) + TMDB_RESULTS_PER_PAGE - 1)
+            // TMDB_RESULTS_PER_PAGE,
+        )
+        session.page = max(0, min(page, page_count - 1))
+        message_id = message.get("message_id")
+        try:
+            if isinstance(message_id, int):
+                telegram(
+                    "editMessageText",
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=result_page_text(session, session.page),
+                    disable_web_page_preview=True,
+                    reply_markup=result_page_markup(session, session.page),
+                )
+                return
         except Exception as exc:
             LOGGER.warning("Could not edit result page: %s", exc)
-
-    send_result_page(chat_id, results, page)
+        send_result_page(chat_id, session, session.page)
 
 
 def main() -> None:

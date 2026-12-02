@@ -1,14 +1,18 @@
-# Movie & TV Show Link Finder Bot
+# Movie & TV Discovery Bot
 
-A Telegram bot that searches your saved streaming/download sites and returns the direct link to any movie or TV show you ask for.
+A Telegram bot for finding movie and TV information and official availability
+listings by region. Search results and availability are provided by TMDB;
+availability listings are powered by JustWatch.
 
 ---
 
 ## Features
 
-- `/movie <title>`, `/tv <title>`, `/anime <title>`, and `/game <title>` search configured sites
-- Plain text searches for movies
-- `/sites`, `/favorites`, `/history`, and `/favorite <title> | <url>` provide lightweight local storage
+- TMDB title search for movies and TV, including anime as TV titles
+- Trending movies and shows, title details, ratings, and regional availability
+- Official TMDB availability links and provider groups for subscription, free,
+  ad-supported, rental, and purchase options
+- `/region`, `/favorites`, and `/history`
 - Supabase storage keeps history, favorites, and cache off the Raspberry Pi SD card
 - Health endpoint at `http://localhost:8080/`
 
@@ -40,11 +44,21 @@ Copy the example env file and fill in at least the bot token:
 cp .env.example .env
 ```
 
-Open `.env` and replace the placeholder:
+Open `.env` and set your Telegram bot token and TMDB API key:
 
 ```
 BOT_TOKEN=your-telegram-bot-token
+TMDB_API_KEY=your-tmdb-v3-api-key
+TMDB_REGION=US
+TMDB_LANGUAGE=en-US
 ```
+
+Create a TMDB account and request an API key from the API section of your
+account settings. Use the v3 API key. Keep it private: on the Raspberry Pi,
+edit `/home/hari/telegram-movie-bot/.env` directly; do not paste it into chat
+or commit it to Git. The deployment workflow preserves the Pi's `.env` file.
+`TMDB_REGION` is the default availability region (ISO 3166-1 country code);
+users can change their own region from the bot's `/start` menu or `/region`.
 
 Set `SUPABASE_URL` and `SUPABASE_KEY` to store history, favorites, and cache
 remotely instead of on the Pi SD card. Supabase is a database/storage service;
@@ -140,21 +154,32 @@ tab. Keep the Pi powered on and connected to GitHub for deployments to run.
 
 ## Usage
 
-### Search a title
+### Search and discover titles
 
 ```
 /movie Inception
 /tv Breaking Bad
 /anime Attack on Titan
-/game GTA 5
 ```
 
-The bot also accepts a plain-text title and detects its category automatically.
+Use `/start` for movie/TV search, trending titles, region selection, favorites,
+and credits. Choose a title from the results to see its overview, rating, and
+availability listings for your selected region. Plain-text titles search the
+last selected category (movies by default). `/game` is not supported.
 
-### View and manage your sites
+### Availability, favorites, and history
 
-Use `/sites`, `/favorites`, and `/history` to inspect configured sites and
-your saved data. Only the master chat sees the delete buttons. The master can
+The bot searches TMDB metadata and official availability listings instead of
+scraping third-party streaming or download sites. Use `/region` to change the
+availability country, `/favorites` to review saved titles, and `/history` to
+review searches. Availability data is powered by JustWatch and may not list
+every service or title in every country.
+
+The About/Credits area identifies TMDB and includes its required attribution:
+"This product uses the TMDB API but is not endorsed or certified by TMDB."
+See [TMDB's logo and attribution guidance](https://www.themoviedb.org/about/logos-attribution).
+
+Only the master chat can use delete commands. The master can
 send `/deletecache`, `/deletestorage`, or `/deleteall`; the bot then asks for
 the password in the next message. The one-message form
 (`/deletecache New_Creation`) is also supported. These commands delete cached
