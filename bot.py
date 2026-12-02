@@ -1,4 +1,4 @@
-    """Telegram movie-search bot."""
+"""Telegram movie-search bot."""
 
 from __future__ import annotations
 
@@ -155,6 +155,7 @@ def supabase_request(table: str, method: str = "GET", query: dict | None = None,
             "Authorization": f"Bearer {SUPABASE_KEY}",
             "Content-Type": "application/json",
             "Accept": "application/json",
+            # resolution=merge-duplicates fixes the primary-key conflict on POST
             "Prefer": "return=representation,resolution=merge-duplicates",
         },
     )
@@ -529,7 +530,6 @@ def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str]]:
             continue
 
     # 2. Fallback: Search DuckDuckGo restricted to this domain
-    # (Helps hugely if the site is JS-rendered or blocks internal search bots)
     if not candidates:
         ddg_url = f"https://html.duckduckgo.com/html/?q=site%3A{domain}+{quote_plus(title)}"
         try:
@@ -537,7 +537,6 @@ def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str]]:
             parser = LinkParser()
             parser.feed(body)
             for href, label in parser.links:
-                # DDG redirects links through their own domain
                 if "uddg=" in href:
                     clean_href = unquote(href.split("uddg=")[1].split("&")[0])
                     if normalise_domain(clean_href) == domain:
@@ -728,6 +727,18 @@ def handle_message(message: dict) -> None:
         send(chat_id, reply)
         return
 
+    if command == "favorite":
+        if "|" not in argument:
+            send(chat_id, "Usage: /favorite <title> | <url>")
+            return
+        title, url = (part.strip() for part in argument.split("|", 1))
+        if not title or not valid_site(url):
+            send(chat_id, "Provide a title and valid http(s) URL.")
+            return
+        save_favorite(chat_id, title, url)
+        send(chat_id, "Saved to favorites.")
+        return
+
     if command in {"deletecache", "deletestorage", "deleteall"}:
         if chat_id != MASTER_CHAT_ID:
             send(chat_id, "This command is restricted.")
@@ -740,6 +751,12 @@ def handle_message(message: dict) -> None:
             send(chat_id, "Password required or invalid password.")
             return
         delete_for_master(chat_id, command)
+        return
+
+    if command == "masterstatus":
+        if chat_id != MASTER_CHAT_ID:
+            return
+        send(chat_id, "Bot is running.\nSearch: Direct Site Scraper\nBackend: " + ("Supabase" if supabase_enabled() else "local SQLite"))
         return
 
     category = "tv" if command == "tv" else "movie"
@@ -785,4 +802,89 @@ def handle_callback_query(callback_query: dict) -> None:
         except Exception:
             pass
 
-    if data == "home
+    if data == "home":
+        send(chat_id, "What would you like to discover?", home_markup())
+        return
+
+    if data == "about":
+        send(chat_id, "This bot scrapes configured movie sites directly to find the exact movie page link you need.")
+        return
+
+    if data == "favorites":
+        rows = list_favorites(chat_id)
+        reply = "\n".join(f"{escape(title)}\n{url}" for title, url in rows) or "No favorites yet."
+        send(chat_id, reply, home_markup())
+        return
+
+    if data.startswith("mode:"):
+        media_type = data.split(":", 1)[1]
+        _search_modes[chat_id] = media_type
+        send(chat_id, f"Send a {media_type} title to search.")
+        return
+
+    if data.startswith("results:"):
+        try:
+            page = int(data.split(":", 1)[1])
+        except ValueError:
+            return
+        session = _search_sessions.get(chat_id)
+        if not session:
+            send(chat_id, "Search results expired. Start a new search.")
+            return
+            
+        page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
+        session.page = max(0, min(page, page_count - 1))
+        message_id = message.get("message_id")
+        
+        try:
+            if isinstance(message_id, int):
+                telegram(
+                    "editMessageText", chat_id=chat_id, message_id=message_id,
+                    text=result_page_text(session, session.page),
+                    disable_web_page_preview=True,
+                    reply_markup=result_page_markup(session, session.page)
+                )
+                return
+        except Exception as exc:
+            LOGGER.warning("Could not edit result page: %s", exc)
+        send_result_page(chat_id, session, session.page)
+
+def main() -> None:
+    logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s | %(levelname)s | %(message)s")
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN is missing")
+    if not supabase_enabled():
+        db().close()
+
+    threading.Thread(target=start_health_server, daemon=True, name="health").start()
+
+    try:
+        telegram("setMyCommands", scope={"type": "default"}, commands=public_commands())
+    except Exception as exc:
+        LOGGER.warning("Could not publish Telegram commands: %s", exc)
+
+    offset = 0
+    while True:
+        try:
+            updates = telegram("getUpdates", offset=offset, timeout=45, allowed_updates=["message", "callback_query"])
+            for update in updates or []:
+                update_id = update["update_id"]
+                try:
+                    if "callback_query" in update:
+                        handle_callback_query(update["callback_query"])
+                    else:
+                        handle_message(update.get("message", {}))
+                except Exception:
+                    LOGGER.exception("Failed to handle update %s", update_id)
+                finally:
+                    offset = update_id + 1
+        except Exception as exc:
+            LOGGER.warning("Polling failed: %s", exc)
+            time.sleep(5)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        LOGGER.exception("Fatal bot error")
+        raise
