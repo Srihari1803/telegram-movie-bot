@@ -29,8 +29,8 @@ LOGGER = logging.getLogger("telegram-movie-bot")
 TELEGRAM_API = "https://api.telegram.org/bot{}/{}"
 
 REQUEST_TIMEOUT = 12
-SEARCH_REQUEST_TIMEOUT = 10
-VERIFY_TIMEOUT = 8
+SEARCH_REQUEST_TIMEOUT = 4  # Reduced so slow sites don't block the search
+VERIFY_TIMEOUT = 4
 CACHE_TTL = 3600
 PASSWORD_PROMPT_TTL = 120
 MASTER_CHAT_ID = 5589716681
@@ -450,7 +450,7 @@ def discover_search_url(base_url: str, title: str) -> list[str]:
     query = quote_plus(canonical_title(title))
     urls = [urljoin(base_url, path.replace("{q}", query)) for path in COMMON_SEARCH_PATHS]
     try:
-        body = fetch(base_url, timeout=5)
+        body = fetch(base_url, timeout=4)
         parser = FormParser()
         parser.feed(body)
         if parser.search_url_template:
@@ -533,9 +533,10 @@ def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str]]:
     search_urls = discover_search_url(site_url, title)
     candidates = {}
     
-    for search_url in search_urls:
+    # Only try the first 2 URLs to save time
+    for search_url in search_urls[:2]:
         try:
-            body = fetch(search_url, timeout=SEARCH_REQUEST_TIMEOUT)
+            body = fetch(search_url, timeout=4)
             parser = LinkParser()
             parser.feed(body)
             for href, label in parser.links:
@@ -550,10 +551,11 @@ def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str]]:
         except Exception:
             continue
 
+    # Fallback: DuckDuckGo search strictly on this domain
     if not candidates:
         ddg_url = f"https://html.duckduckgo.com/html/?q=site%3A{domain}+{quote_plus(title)}"
         try:
-            body = fetch(ddg_url, timeout=SEARCH_REQUEST_TIMEOUT)
+            body = fetch(ddg_url, timeout=5)
             parser = LinkParser()
             parser.feed(body)
             for href, label in parser.links:
@@ -569,7 +571,7 @@ def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str]]:
     ranked = sorted(candidates.items(), key=lambda x: x[1][0], reverse=True)
     results = []
     
-    for url, (score, label) in ranked[:3]:
+    for url, (score, label) in ranked[:2]: # Only take top 2 per site
         final_url = verify_page(url, title)
         if final_url:
             results.append((domain, final_url, label))
@@ -580,10 +582,11 @@ def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str]]:
 def search_all_sites(title: str) -> list[tuple[str, str, str]]:
     sites = SITES.get("movie", []) + SITES.get("tv", [])
     if not sites:
+        LOGGER.error("SITES is empty. Check sites.json.")
         return []
         
     merged_results = []
-    with ThreadPoolExecutor(max_workers=10) as executor:
+    with ThreadPoolExecutor(max_workers=15) as executor:
         future_to_site = {executor.submit(search_single_site, site, title): site for site in sites}
         for future in as_completed(future_to_site):
             try:
@@ -793,6 +796,10 @@ def handle_message(message: dict) -> None:
         return
 
     # 4. Standard Movie Search
+    if not SITES.get("movie") and not SITES.get("tv"):
+        send(chat_id, "❌ No sites are configured. Please check `sites.json`.")
+        return
+
     category = "tv" if command == "tv" else "movie"
     if command in {"movie", "tv"}:
         _search_modes[chat_id] = category
