@@ -718,12 +718,16 @@ def handle_message(message: dict) -> None:
     text = text.replace("\u200b", "").strip()
     LOGGER.info("Received message from %s: %s", chat_id, text)
     
-    # 2. Strict command parsing
+    # 2. Safely extract command if it exists
+    command = ""
+    argument = ""
     if text.startswith("/"):
         parts = text.split(" ", 1)
         command = parts[0].lstrip("/").split("@")[0].lower()
         argument = parts[1].strip() if len(parts) > 1 else ""
 
+    # 3. Handle pure commands
+    if text.startswith("/"):
         if command in {"start", "help"}:
             send(chat_id, "🎥 Welcome to the Movie Bot!\n\nSend me a movie or TV show title to search across all configured sites.\nChoose a category below or just type a title.", home_markup())
             return
@@ -776,11 +780,12 @@ def handle_message(message: dict) -> None:
             send(chat_id, "Bot is running.\nSearch: Direct Site Scraper\nBackend: " + ("Supabase" if supabase_enabled() else "local SQLite"))
             return
 
-        # If it's a command but not recognized, just ignore it or warn
-        send(chat_id, "Unknown command. Just type a movie title (without a /) to search!")
-        return
+        # If it's a command but not a recognized standalone command, check if it's /movie or /tv
+        if command not in {"movie", "tv"}:
+            send(chat_id, "Unknown command. Just type a movie title (without a /) to search!")
+            return
 
-    # 3. Password Handler (if bot is waiting for master password)
+    # 4. Password Handler (if bot is waiting for master password)
     pending = _pending_passwords.get(chat_id)
     if pending:
         pending_command, created_at = pending
@@ -795,20 +800,24 @@ def handle_message(message: dict) -> None:
             send(chat_id, "Password required or invalid password.")
         return
 
-    # 4. Standard Movie Search
+    # 5. Standard Movie Search
     if not SITES.get("movie") and not SITES.get("tv"):
         send(chat_id, "❌ No sites are configured. Please check `sites.json`.")
         return
 
-    category = "tv" if command == "tv" else "movie"
+    # Default category to movie
+    category = "movie"
+    title = text
+
+    # Handle /movie and /tv prefixes
     if command in {"movie", "tv"}:
+        category = command
         _search_modes[chat_id] = category
         title = argument
     else:
-        title = text
+        category = _search_modes.get(chat_id, "movie")
 
     if not title:
-        _search_modes[chat_id] = category
         send(chat_id, f"Send a {category} title to search.", home_markup())
         return
 
