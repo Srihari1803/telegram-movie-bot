@@ -27,12 +27,10 @@ A Telegram bot that searches your saved streaming/download sites and returns the
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-pip install -r requirements.txt
 ```
 
-The pinned packages in `requirements.txt` are installed in the virtual
-environment. On a Raspberry Pi, use the system Python version supported by
-those packages.
+The bot uses only Python's standard library, so no third-party packages need
+to be installed. `requirements.txt` is kept for deployment tooling.
 
 ### 3. Configure the token
 
@@ -107,7 +105,6 @@ running. Install the systemd service once so the bot starts after a Pi reboot:
 ```bash
 cd ~/telegram-movie-bot
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
 sudo cp deploy/telegram-movie-bot.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now telegram-movie-bot.service
