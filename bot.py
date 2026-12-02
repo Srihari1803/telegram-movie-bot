@@ -93,6 +93,7 @@ class SearchSession:
     media_type: str
     results: list[dict]
     page: int = 0
+    search_time: float = 0.0
 
 _search_sessions: dict[int, SearchSession] = {}
 _search_modes: dict[int, str] = {}
@@ -424,6 +425,9 @@ def canonical_title(title: str) -> str:
 def tokenize(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", text.lower().replace("'", "").replace("\u2019", ""))
 
+def extract_years(text: str) -> set[str]:
+    return set(re.findall(r"\b(19|20)\d{2}\b", text))
+
 def clean_movie_label(raw_label: str, query: str) -> str:
     label = raw_label.strip()
     
@@ -619,16 +623,17 @@ def send(chat_id: int, text: str, reply_markup: dict | None = None) -> None:
 def home_markup() -> dict:
     return {
         "inline_keyboard": [
-            [{"text": "Movies", "callback_data": "mode:movie"}, {"text": "TV Shows", "callback_data": "mode:tv"}],
-            [{"text": "Favorites", "callback_data": "favorites"}],
-            [{"text": "About", "callback_data": "about"}],
+            [{"text": "🎥 Movies", "callback_data": "mode:movie"}, {"text": "📺 TV Shows", "callback_data": "mode:tv"}],
+            [{"text": "⭐ Favorites", "callback_data": "favorites"}],
+            [{"text": "ℹ️ About", "callback_data": "about"}],
         ]
     }
 
-def disambiguation_markup(options: list[str]) -> dict:
+def ask_question_markup(options: list[tuple[str, str]]) -> dict:
+    """Builds a keyboard with a list of (Label, CallbackData) options."""
     keyboard = []
-    for idx, opt in enumerate(options[:10]): # Limit to 10 options
-        keyboard.append([{"text": opt[:60], "callback_data": f"disambig:{idx}"}])
+    for label, callback in options[:10]: # Max 10 to fit Telegram
+        keyboard.append([{"text": label[:60], "callback_data": callback}])
     keyboard.append([{"text": "🏠 Home", "callback_data": "home"}])
     return {"inline_keyboard": keyboard}
 
@@ -638,8 +643,9 @@ def result_page_markup(session: SearchSession, page: int) -> dict:
     keyboard: list[list[dict]] = []
     
     for item in session.results[start:start + RESULTS_PER_PAGE]:
-        button_text = f"[{item['site']}] {item['title']}"[:60]
-        keyboard.append([{"text": button_text, "url": item["url"]}])
+        # UI Card format: Movie Name (Year) - [Site Domain]
+        button_text = f"🎬 {item['title']} - [{item['site']}]"
+        keyboard.append([{"text": button_text[:60], "url": item["url"]}])
 
     nav = []
     if page > 0:
@@ -655,16 +661,22 @@ def result_page_markup(session: SearchSession, page: int) -> dict:
 def result_page_text(session: SearchSession, page: int) -> str:
     page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
     
-    text = f'🎬 Direct links for "{session.query}"\n\n'
-    text += f"Found {len(session.results)} direct movie pages.\n"
-    text += "Tap a button below to open the movie directly.\n\n"
-    text += f"Page {page + 1}/{page_count}"
+    # Futuristic / Clean UI
+    text = f'🔍 <b>Results for:</b> "{session.query.title()}"\n'
+    text += f"⚡ <i>Found in {session.search_time:.2f}s</i>\n\n"
+    text += f"📄 Page {page + 1}/{page_count}"
     return text
 
 def send_result_page(chat_id: int, session: SearchSession, page: int) -> None:
     page_count = max(1, (len(session.results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE)
     session.page = max(0, min(page, page_count - 1))
-    send(chat_id, result_page_text(session, session.page), result_page_markup(session, session.page))
+    # Parse mode HTML lets us use bold text
+    telegram("sendMessage", 
+             chat_id=chat_id, 
+             text=result_page_text(session, session.page), 
+             reply_markup=result_page_markup(session, session.page),
+             parse_mode="HTML",
+             disable_web_page_preview=True)
 
 def escape(text: str) -> str:
     return html.escape(text, quote=False)
@@ -739,11 +751,11 @@ def handle_message(message: dict) -> None:
         return
 
     if command in {"start", "help"}:
-        send(chat_id, "Send me a movie or TV show title to search across all configured sites.\nChoose a category below or just type a title.", home_markup())
+        send(chat_id, "🎥 <b>Welcome to the Movie Bot!</b>\n\nSend me a movie or TV show title to search across all configured sites.\nChoose a category below or just type a title.", home_markup())
         return
 
     if command == "about":
-        send(chat_id, "This bot scrapes configured movie sites directly to find the exact movie page link you need.")
+        send(chat_id, "⚡ <b>Direct Link Scraper</b>\n\nThis bot searches configured movie sites directly to find the exact movie page link you need, avoiding fake links and homepages.")
         return
 
     if command == "favorites":
@@ -801,48 +813,77 @@ def handle_message(message: dict) -> None:
         send(chat_id, f"Send a {category} title to search.", home_markup())
         return
 
-    send(chat_id, f'Searching all sites for "{title}"...')
+    # Check if the title already contains a year (e.g., "Dune 2021")
+    year_match = re.search(r"\b(19|20)\d{2}\b", title)
+    if year_match:
+        year = year_match.group(0)
+        title = title.replace(year, "").strip()
+    else:
+        year = ""
+
+    msg = send(chat_id, f'🔍 <i>Searching all sites for "{title}"...</i>')
+    
+    # Start timer
+    start_time = time.time()
 
     try:
         results = search_all_sites(title)
         save_history(chat_id, title, category)
 
+        search_time = time.time() - start_time
+
         if not results:
-            send(chat_id, "No matching titles found on any of the configured sites.")
+            send(chat_id, "❌ No matching titles found on any of the configured sites.")
             return
 
-        # --- DISAMBIGUATION LOGIC ---
-        # Group by cleaned label to see if we have multiple unique movies (e.g., "Spider-Man (2002)" vs "Spider-Man (2024)")
-        grouped = {}
+        # 1. Clean the results into a dictionary format
+        parsed_results = []
         for s, u, l in results:
             clean_label = clean_movie_label(l, title)
-            if clean_label not in grouped:
-                grouped[clean_label] = []
-            grouped[clean_label].append({"site": s, "url": u, "title": clean_label})
-
-        # If there are 2 or more unique movies, ask the user to clarify
-        if len(grouped) > 1 and len(grouped) <= 8:
-            session = SearchSession(query=title, media_type=category, results=[], page=-1) # page=-1 indicates disambiguation
-            # Flatten to store in session, but preserve the group order
-            flat_results = []
-            options = []
-            for clean_label, items in grouped.items():
-                options.append(clean_label)
-                # Store all links for this specific label
-                flat_results.append({"label": clean_label, "links": items})
+            # Extract the year from the label if it has one
+            label_years = extract_years(clean_label)
+            found_year = list(label_years)[0] if label_years else ""
             
-            session.results = flat_results
+            parsed_results.append({
+                "site": s, "url": u, "title": clean_label,
+                "year": found_year
+            })
+
+        # 2. Identify if there are multiple unique titles or years
+        unique_years = set(r["year"] for r in parsed_results if r["year"])
+        unique_titles = set(r["title"] for r in parsed_results)
+        
+        needs_clarification = False
+        questions = []
+
+        # Condition A: The user didn't specify a year, and we found multiple years
+        if not year and len(unique_years) > 1:
+            needs_clarification = True
+            for y in sorted(unique_years):
+                questions.append((f"📅 Year: {y}", f"filter_year:{y}"))
+
+        # Condition B: We found very similar titles but with extra words (e.g., "Interstellar" vs "Interstellar Ella")
+        if len(unique_titles) > 1 and not needs_clarification:
+            # If there are multiple unique titles, let them pick the exact one
+            for t in sorted(unique_titles):
+                questions.append((f"🎬 {t}", f"filter_title:{t}"))
+
+        if needs_clarification or len(questions) > 1:
+            # Ask the user to pick the correct year or title
+            session = SearchSession(query=title, media_type=category, results=parsed_results, page=-1, search_time=search_time)
             _search_sessions[chat_id] = session
             
-            send(chat_id, f'I found multiple matches for "{title}".\nWhich one did you mean?', disambiguation_markup(options))
+            msg_text = f'⚠️ <b>Multiple matches found for:</b> "{title}"\n\n'
+            if not year and len(unique_years) > 1:
+                msg_text += "Please select the correct year to narrow the search:"
+            else:
+                msg_text += "Please select the exact title you are looking for:"
+                
+            telegram("sendMessage", chat_id=chat_id, text=msg_text, reply_markup=ask_question_markup(questions), parse_mode="HTML")
             return
 
-        # If only 1 unique movie, just show it
-        session_results = [
-            {"site": s, "url": u, "title": clean_movie_label(l, title)} 
-            for s, u, l in results
-        ]
-        session = SearchSession(query=title, media_type=category, results=session_results)
+        # 3. If only 1 clear result, just show it directly
+        session = SearchSession(query=title, media_type=category, results=parsed_results, search_time=search_time)
         _search_sessions[chat_id] = session
         send_result_page(chat_id, session, 0)
 
@@ -870,7 +911,7 @@ def handle_callback_query(callback_query: dict) -> None:
         return
 
     if data == "about":
-        send(chat_id, "This bot scrapes configured movie sites directly to find the exact movie page link you need.")
+        send(chat_id, "⚡ <b>Direct Link Scraper</b>\n\nThis bot searches configured movie sites directly to find the exact movie page link you need.", parse_mode="HTML")
         return
 
     if data == "favorites":
@@ -885,20 +926,38 @@ def handle_callback_query(callback_query: dict) -> None:
         send(chat_id, f"Send a {media_type} title to search.")
         return
 
-    if data.startswith("disambig:"):
+    if data.startswith("filter_year:"):
         try:
-            idx = int(data.split(":", 1)[1])
+            year = data.split(":", 1)[1]
         except ValueError:
             return
         session = _search_sessions.get(chat_id)
-        if not session or session.page != -1:
-            send(chat_id, "Session expired. Start a new search.")
+        if not session:
             return
+            
+        # Filter existing results by this year
+        filtered = [r for r in session.results if r["year"] == year]
         
-        group = session.results[idx]
         # Create a new session for the specific links
-        new_results = group["links"]
-        new_session = SearchSession(query=group["label"], media_type=session.media_type, results=new_results)
+        new_session = SearchSession(query=f"{session.query} ({year})", media_type=session.media_type, results=filtered, search_time=session.search_time)
+        _search_sessions[chat_id] = new_session
+        send_result_page(chat_id, new_session, 0)
+        return
+
+    if data.startswith("filter_title:"):
+        try:
+            exact_title = data.split(":", 1)[1]
+        except ValueError:
+            return
+        session = _search_sessions.get(chat_id)
+        if not session:
+            return
+            
+        # Filter existing results by this exact title
+        filtered = [r for r in session.results if r["title"] == exact_title]
+        
+        # Create a new session for the specific links
+        new_session = SearchSession(query=exact_title, media_type=session.media_type, results=filtered, search_time=session.search_time)
         _search_sessions[chat_id] = new_session
         send_result_page(chat_id, new_session, 0)
         return
@@ -922,6 +981,7 @@ def handle_callback_query(callback_query: dict) -> None:
                 telegram(
                     "editMessageText", chat_id=chat_id, message_id=message_id,
                     text=result_page_text(session, session.page),
+                    parse_mode="HTML",
                     disable_web_page_preview=True,
                     reply_markup=result_page_markup(session, session.page)
                 )
@@ -967,5 +1027,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
-        LOGGER.Fatal("Fatal bot error")
+        LOGGER.exception("Fatal bot error")
         raise
