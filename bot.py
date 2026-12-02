@@ -1,4 +1,4 @@
-"""Telegram movie-search bot with Poster support and exact grouping."""
+"""Telegram movie-search bot with TMDB integration and Poster support."""
 
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ SITES_FILE = BASE_DIR / "sites.json"
 
 LOGGER = logging.getLogger("telegram-movie-bot")
 TELEGRAM_API = "https://api.telegram.org/bot{}/{}"
+TMDB_API_URL = "https://api.themoviedb.org/3"
+TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
 
 REQUEST_TIMEOUT = 12
 SEARCH_REQUEST_TIMEOUT = 5
@@ -78,6 +80,7 @@ def load_env() -> None:
 load_env()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 MASTER_DELETE_PASSWORD = os.getenv("MASTER_DELETE_PASSWORD", "")
@@ -92,7 +95,7 @@ class SearchSession:
     page: int = 0
     search_time: float = 0.0
     cover_img: str = ""
-    combos: list[str] = field(default_factory=list)
+    combos: list[dict] = field(default_factory=list)
 
 _search_sessions: dict[int, SearchSession] = {}
 _search_modes: dict[int, str] = {}
@@ -216,6 +219,34 @@ def delete_remote(scope: str) -> None:
         supabase_request("bot_favorites", method="DELETE", query={"id": "not.is.null"})
     if scope in {"cache", "all"}:
         supabase_request("bot_cache", method="DELETE", query={"query": "not.is.null"})
+
+# ---------------------------------------------------------------------------
+# TMDB Integration
+# ---------------------------------------------------------------------------
+
+def tmdb_request(path: str, params: dict[str, str]) -> dict:
+    if not TMDB_API_KEY:
+        raise RuntimeError("TMDB_API_KEY is missing from .env")
+    query = urlencode({"api_key": TMDB_API_KEY, **params})
+    req = Request(f"{TMDB_API_URL}{path}?{query}", headers={"Accept": "application/json"})
+    with urlopen(req, timeout=REQUEST_TIMEOUT) as response:
+        return json.loads(response.read().decode())
+
+def search_tmdb(title: str, media_type: str) -> list[dict]:
+    try:
+        data = tmdb_request(f"/search/{media_type}", {"query": title, "include_adult": "false"})
+        results = []
+        for item in data.get("results", [])[:10]:
+            t = item.get("title") or item.get("name")
+            if not t: continue
+            release = item.get("release_date") or item.get("first_air_date") or ""
+            year = release[:4] if release else ""
+            poster = f"{TMDB_IMAGE_BASE}{item['poster_path']}" if item.get("poster_path") else ""
+            results.append({"title": t, "year": year, "poster": poster})
+        return results
+    except Exception as e:
+        LOGGER.error("TMDB failed: %s", e)
+        return []
 
 # ---------------------------------------------------------------------------
 # Scraper Logic
@@ -348,21 +379,6 @@ def canonical_title(title: str) -> str:
 def tokenize(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", text.lower().replace("'", "").replace("\u2019", ""))
 
-def extract_years(text: str) -> set[str]:
-    return set(re.findall(r"\b(19|20)\d{2}\b", text))
-
-def clean_movie_label(raw_label: str, query: str) -> str:
-    label = raw_label.strip()
-    junk = ["watch now", "watch online", "download", "full movie", "streaming", "free", "hd", "4k", "1080p", "720p", "480p"]
-    for j in junk:
-        label = re.sub(rf"(?i)\b{j}\b", "", label).strip()
-    year_match = re.search(r"\b(19|20)\d{2}\b", label)
-    year = f" ({year_match.group(0)})" if year_match else ""
-    digit_count = sum(c.isdigit() for c in label)
-    if len(label) > 40 or digit_count > 4 or not label:
-        return f"{query.title()}{year}"
-    return f"{label}{year}"
-
 COMMON_SEARCH_PATHS = ["/?s={q}", "/search?q={q}", "/search/{q}", "/?search={q}", "/search?keyword={q}", "/index.php?search={q}", "/search/{q}/1.html"]
 
 def discover_search_url(base_url: str, title: str) -> list[str]:
@@ -402,11 +418,6 @@ def score_link(title: str, url: str, label: str) -> int:
     score = 0
     if slug_match: score += 100
     if label_match: score += 40
-    
-    q_years = {t for t in q_tokens if re.fullmatch(r"(?:19|20)\d{2}", t)}
-    if q_years:
-        cand_years = {t for t in (slug_toks + label_toks) if re.fullmatch(r"(?:19|20)\d{2}", t)}
-        if cand_years and not (q_years & cand_years): return 0
 
     if any(x in url_path for x in ["/category/", "/genre/", "/tag/", "/page/"]): score -= 100
     return score
@@ -430,7 +441,7 @@ def verify_page(url: str, title: str) -> str | None:
 
     return final_url
 
-def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str, str]]:
+def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str]]:
     domain = normalise_domain(site_url)
     search_urls = discover_search_url(site_url, title)
     candidates = {}
@@ -446,7 +457,6 @@ def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str, s
                     continue
                 score = score_link(title, absolute, label)
                 if score > 0:
-                    # Convert relative image URLs to absolute URLs so Telegram can load them
                     if img_src and img_src.startswith("//"): img_src = "https:" + img_src
                     elif img_src and img_src.startswith("/"): img_src = urljoin(site_url, img_src)
                     
@@ -459,11 +469,11 @@ def search_single_site(site_url: str, title: str) -> list[tuple[str, str, str, s
     for url, (score, label, img) in ranked[:2]:
         final_url = verify_page(url, title)
         if final_url:
-            results.append((domain, final_url, label, img))
+            results.append((domain, final_url, label))
         if len(results) >= 2: break
     return results
 
-def search_all_sites(title: str) -> list[tuple[str, str, str, str]]:
+def search_all_sites(title: str) -> list[tuple[str, str, str]]:
     sites = SITES.get("movie", []) + SITES.get("tv", [])
     if not sites: return []
         
@@ -484,7 +494,7 @@ def search_all_sites(title: str) -> list[tuple[str, str, str, str]]:
             parser.feed(body)
             seen_urls = set(r[1] for r in merged_results)
             
-            for href, label, img_src in parser.links:
+            for href, label, _ in parser.links:
                 if "uddg=" in href:
                     clean_href = unquote(href.split("uddg=")[1].split("&")[0])
                     dom = normalise_domain(clean_href)
@@ -492,8 +502,7 @@ def search_all_sites(title: str) -> list[tuple[str, str, str, str]]:
                         score = score_link(title, clean_href, label)
                         if score > 0:
                             seen_urls.add(clean_href)
-                            if img_src and img_src.startswith("//"): img_src = "https:" + img_src
-                            merged_results.append((dom, clean_href, label or title, img_src))
+                            merged_results.append((dom, clean_href, label or title))
         except Exception: pass
             
     return merged_results
@@ -701,65 +710,70 @@ def handle_message(message: dict) -> None:
         year = ""
 
     try:
-        msg_data = send(chat_id, f"🔍 Searching for \"{title}\"...")
+        msg_data = send(chat_id, f"🔍 Searching TMDB for \"{title}\"...")
         msg_id = msg_data.get("message_id")
     except Exception: msg_id = None
 
-    start_time = time.time()
+    # 1. Search TMDB first
+    tmdb_results = search_tmdb(title, category)
 
-    try:
-        results = search_all_sites(title)
-        save_history(chat_id, title, category)
-        search_time = time.time() - start_time
+    if msg_id:
+        try: telegram("deleteMessage", chat_id=chat_id, message_id=msg_id)
+        except Exception: pass
 
-        if msg_id:
-            try: telegram("deleteMessage", chat_id=chat_id, message_id=msg_id)
-            except Exception: pass
-
-        if not results:
-            send(chat_id, "❌ No matching titles found on any of the configured sites.")
-            return
-
-        parsed_results = []
-        best_img = ""
-        for s, u, l, img in results:
-            clean_label = clean_movie_label(l, title)
-            label_years = extract_years(clean_label)
-            found_year = list(label_years)[0] if label_years else ""
-            
-            parsed_results.append({"site": s, "url": u, "title": clean_label, "year": found_year})
-            
-            if img and not best_img:
-                best_img = img
-
-        # SORTING FIX: Group identical titles and years together
-        parsed_results.sort(key=lambda x: (x["title"].lower(), x["year"], x["site"]))
-
-        # DISAMBIGUATION FIX: Ask for Year ONLY if there are multiple years.
-        # This ignores messy title variations like "Watch Spider-Man online" vs "Spider-Man (2026)"
-        unique_years = set(r["year"] for r in parsed_results if r["year"])
-        unique_years_sorted = sorted(list(unique_years), reverse=True)
+    # 2. If TMDB finds multiple matches, ask the user to pick one
+    if len(tmdb_results) > 1 and not year:
+        questions = []
+        for idx, item in enumerate(tmdb_results):
+            yr = f"{item['year']}" if item['year'] else "N/A"
+            label = f"📅 {yr} - {item['title']}"
+            questions.append((label, f"tmdb_pick:{idx}"))
         
-        if not year and len(unique_years_sorted) > 1:
-            # We only ask for the year, which is much cleaner!
-            questions = []
-            for idx, y in enumerate(unique_years_sorted):
-                questions.append((f"📅 Year: {y}", f"filter_year:{y}"))
-            
-            session = SearchSession(query=title, media_type=category, results=parsed_results, page=-1, search_time=search_time, combos=unique_years_sorted)
-            _search_sessions[chat_id] = session
-            
-            msg_text = f'⚠️ Multiple years found for: "{title}"\n\nPlease select the correct year to narrow the search:'
-            telegram("sendMessage", chat_id=chat_id, text=msg_text, reply_markup=ask_question_markup(questions))
-            return
-
-        session = SearchSession(query=title, media_type=category, results=parsed_results, search_time=search_time, cover_img=best_img)
+        session = SearchSession(query=title, media_type=category, results=[], page=-1, combos=tmdb_results)
         _search_sessions[chat_id] = session
-        send_result_page(chat_id, session, 0)
+        
+        msg_text = f'⚠️ Multiple matches found for: "{title}"\n\nPlease select the exact movie you are looking for:'
+        telegram("sendMessage", chat_id=chat_id, text=msg_text, reply_markup=ask_question_markup(questions))
+        return
+        
+    # 3. If only 1 match or no TMDB match, proceed directly
+    if len(tmdb_results) == 1:
+        exact_title = tmdb_results[0]["title"]
+        exact_year = tmdb_results[0]["year"]
+        poster = tmdb_results[0]["poster"]
+    else:
+        exact_title = title
+        exact_year = year
+        poster = ""
 
-    except Exception as exc:
-        LOGGER.exception("Search failed")
-        send(chat_id, f"An error occurred: {str(exc)}")
+    execute_site_search(chat_id, category, exact_title, exact_year, poster, msg_id=None)
+
+def execute_site_search(chat_id: int, category: str, title: str, year: str, poster: str, msg_id: int | None = None):
+    try:
+        msg_data = send(chat_id, f"🔍 Searching sites for \"{title}\"...")
+        search_msg_id = msg_data.get("message_id")
+    except Exception: search_msg_id = None
+
+    start_time = time.time()
+    results = search_all_sites(title)
+    save_history(chat_id, title, category)
+    search_time = time.time() - start_time
+
+    if search_msg_id:
+        try: telegram("deleteMessage", chat_id=chat_id, message_id=search_msg_id)
+        except Exception: pass
+
+    if not results:
+        send(chat_id, f"❌ No direct links found for \"{title}\" on any of the configured sites.")
+        return
+
+    parsed_results = []
+    for s, u, l in results:
+        parsed_results.append({"site": s, "url": u, "title": title, "year": year})
+
+    session = SearchSession(query=title, media_type=category, results=parsed_results, search_time=search_time, cover_img=poster)
+    _search_sessions[chat_id] = session
+    send_result_page(chat_id, session, 0)
 
 def handle_callback_query(callback_query: dict) -> None:
     callback_id = callback_query.get("id")
@@ -789,19 +803,24 @@ def handle_callback_query(callback_query: dict) -> None:
         send(chat_id, f"Send a {media_type} title to search.")
         return
     
-    if data.startswith("filter_year:"):
-        try: target_year = data.split(":", 1)[1]
+    if data.startswith("tmdb_pick:"):
+        try: idx = int(data.split(":", 1)[1])
         except ValueError: return
         session = _search_sessions.get(chat_id)
-        if not session: return
+        if not session or not session.combos: return
         
-        # Filter by year, ignoring the title variations
-        filtered = [r for r in session.results if r["year"] == target_year]
+        item = session.combos[idx]
+        exact_title = item["title"]
+        exact_year = item["year"]
+        poster = item["poster"]
         
-        query_str = f"{session.query} ({target_year})"
-        new_session = SearchSession(query=query_str, media_type=session.media_type, results=filtered, search_time=session.search_time, cover_img=session.cover_img)
-        _search_sessions[chat_id] = new_session
-        send_result_page(chat_id, new_session, 0)
+        # Clean up the prompt message
+        message_id = message.get("message_id")
+        if isinstance(message_id, int):
+            try: telegram("deleteMessage", chat_id=chat_id, message_id=message_id)
+            except Exception: pass
+
+        execute_site_search(chat_id, session.media_type, exact_title, exact_year, poster)
         return
 
     if data.startswith("results:"):
